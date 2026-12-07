@@ -1814,13 +1814,11 @@ def _create_grid_mapping(
     dset.attrs.update(crs.to_cf())
     # Also add the GeoTransform
     gt_string = " ".join([str(x) for x in gt])
-    dset.attrs.update(
-        {
-            "GeoTransform": gt_string,
-            "units": "unitless",
-            "long_name": "Dummy variable with geo-referencing metadata in attributes",
-        }
-    )
+    dset.attrs.update({
+        "GeoTransform": gt_string,
+        "units": "unitless",
+        "long_name": "Dummy variable with geo-referencing metadata in attributes",
+    })
 
     return dset
 
@@ -1906,25 +1904,19 @@ def process_compressed_slc(info: CompressedSLCInfo) -> Path:
             grid_mapping_dset_name, (), data=epsg, dtype=np.int32
         )
         proj_var.attrs.update(crs.to_cf())
-        proj_var.attrs.update(
-            {
-                "epsg_code": epsg,
-                "GeoTransform": " ".join(str(v) for v in gt),
-                "units": "unitless",
-                "long_name": (
-                    "Dummy variable with geo-referencing metadata in attributes"
-                ),
-            }
-        )
+        proj_var.attrs.update({
+            "epsg_code": epsg,
+            "GeoTransform": " ".join(str(v) for v in gt),
+            "units": "unitless",
+            "long_name": "Dummy variable with geo-referencing metadata in attributes",
+        })
         for name, arr in ((y_name, y_arr), (x_name, x_arr)):
             coord_var = data_group.create_variable(name, (name,), data=arr, dtype=float)
-            coord_var.attrs.update(
-                {
-                    "standard_name": f"projection_{name[0]}_coordinate",
-                    "long_name": f"{name[0]} coordinate of projection",
-                    "units": "meters",
-                }
-            )
+            coord_var.attrs.update({
+                "standard_name": f"projection_{name[0]}_coordinate",
+                "long_name": f"{name[0]} coordinate of projection",
+                "units": "meters",
+            })
         # gt = (x_origin, x_res, 0, y_origin, 0, y_res); y_res is negative
         data_group.create_variable(
             "xCoordinateSpacing", (), data=float(gt[1]), dtype=np.float64
@@ -1942,14 +1934,12 @@ def process_compressed_slc(info: CompressedSLCInfo) -> Path:
             fillvalue=np.nan + 0j,
             **HDF5_OPTS,
         )
-        slc_var.attrs.update(
-            {
-                **attrs,
-                "long_name": "Compressed SLC",
-                "description": "Compressed SLC product",
-                "grid_mapping": grid_mapping_dset_name,
-            }
-        )
+        slc_var.attrs.update({
+            **attrs,
+            "long_name": "Compressed SLC",
+            "description": "Compressed SLC product",
+            "grid_mapping": grid_mapping_dset_name,
+        })
 
         disp_var = data_group.create_variable(
             dispersion_dset_name,
@@ -1958,14 +1948,12 @@ def process_compressed_slc(info: CompressedSLCInfo) -> Path:
             fillvalue=np.nan,
             **HDF5_OPTS,
         )
-        disp_var.attrs.update(
-            {
-                "units": "unitless",
-                "long_name": "Amplitude Dispersion",
-                "description": "Amplitude dispersion for the compressed SLC files.",
-                "grid_mapping": grid_mapping_dset_name,
-            }
-        )
+        disp_var.attrs.update({
+            "units": "unitless",
+            "long_name": "Amplitude Dispersion",
+            "description": "Amplitude dispersion for the compressed SLC files.",
+            "grid_mapping": grid_mapping_dset_name,
+        })
 
         if mask_file is not None:
             # Same dataset name and encoding as a GSLC `mask` (>= 1 valid, 0 invalid)
@@ -1976,16 +1964,14 @@ def process_compressed_slc(info: CompressedSLCInfo) -> Path:
                 fillvalue=0,
                 **HDF5_OPTS,
             )
-            mask_var.attrs.update(
-                {
-                    "long_name": "valid sample mask",
-                    "description": (
-                        "Combined validity mask of all the inputs used up to this"
-                        " compressed SLC. 1 where valid in every input, 0 elsewhere."
-                    ),
-                    "grid_mapping": grid_mapping_dset_name,
-                }
-            )
+            mask_var.attrs.update({
+                "long_name": "valid sample mask",
+                "description": (
+                    "Combined validity mask of all the inputs used up to this"
+                    " compressed SLC. 1 where valid in every input, 0 elsewhere."
+                ),
+                "grid_mapping": grid_mapping_dset_name,
+            })
 
         if qfsp_mask_file is not None:
             # Same dataset name and encoding as a GSLC `inputDataExceptionMask`
@@ -1996,17 +1982,15 @@ def process_compressed_slc(info: CompressedSLCInfo) -> Path:
                 fillvalue=0,
                 **HDF5_OPTS,
             )
-            qfsp_var.attrs.update(
-                {
-                    "long_name": "input data exception (QFSP) mask",
-                    "description": (
-                        "Combined QFSP mask (`inputDataExceptionMask`) of all the"
-                        " inputs used up to this compressed SLC. 1 where valid in"
-                        " every input, 0 elsewhere."
-                    ),
-                    "grid_mapping": grid_mapping_dset_name,
-                }
-            )
+            qfsp_var.attrs.update({
+                "long_name": "input data exception (QFSP) mask",
+                "description": (
+                    "Combined QFSP mask (`inputDataExceptionMask`) of all the"
+                    " inputs used up to this compressed SLC. 1 where valid in"
+                    " every input, 0 elsewhere."
+                ),
+                "grid_mapping": grid_mapping_dset_name,
+            })
 
     # Fill both datasets one strip at a time using iter_blocks
     slc_dset_path = f"{group_name}/{dset_name}"
