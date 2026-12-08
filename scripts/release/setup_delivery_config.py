@@ -358,7 +358,7 @@ def make_algorithm_parameters(kind: str, mode: ProcessingMode) -> Path:
     """Write the algorithm parameters file for `kind` (freqA/ionosphere) and `mode`."""
     base = AlgorithmParameters().model_dump(mode="json")
     params = AlgorithmParameters.model_validate(
-        _merge(base, ALGORITHM_PARAMETERS[(kind, mode)])
+        _merge(base, ALGORITHM_PARAMETERS[kind, mode])
     )
     name = "algorithm_parameters" if kind == "freqA" else f"algorithm_parameters_{kind}"
     outfile = CFG_DIR / f"{name}_{mode.value}.yaml"
