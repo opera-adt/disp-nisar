@@ -347,8 +347,6 @@ def run(
             run_ionosphere_estimation,
         )
 
-        ref_point = read_reference_point(out_paths.timeseries_paths[0].parent)
-
         # if GUNW are not specified, run splitspectrum based on freq.A/B
         # load algorithm_ionosphere_parameters.yaml for freq.B
         cfg_freqB = pge_runconfig.to_workflow(
