@@ -347,8 +347,6 @@ def run(
             run_ionosphere_estimation,
         )
 
-        ref_point = read_reference_point(out_paths.timeseries_paths[0].parent)
-
         # if GUNW are not specified, run splitspectrum based on freq.A/B
         # load algorithm_ionosphere_parameters.yaml for freq.B
         cfg_freqB = pge_runconfig.to_workflow(
@@ -359,7 +357,13 @@ def run(
         cfg_freqB.output_options.bounds = cfg.output_options.bounds
         cfg_freqB.output_options.bounds_epsg = cfg.output_options.bounds_epsg
         cfg_freqB.output_options.epsg = cfg.output_options.epsg
-        cfg_freqB.timeseries_options.reference_point = (ref_point.row, ref_point.col)
+        # Do NOT pass the freqA (row, col) to freqB: freqB is on a different grid
+        # (different stride/posting), so the same indices point to a different
+        # place on the ground (and can land on an all-NaN area, which zeroes the
+        # whole freqB timeseries). Let dolphin pick a valid freqB reference;
+        # `estimate_pair_ionosphere` re-references freqB to the freqA reference
+        # point geographically after resampling onto the freqA grid.
+        cfg_freqB.timeseries_options.reference_point = None
 
         # Note: implement and test carying compressed slcs
         # with forward/historical mode, for workflow with freqB

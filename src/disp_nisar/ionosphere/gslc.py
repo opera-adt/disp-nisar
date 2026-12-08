@@ -240,12 +240,28 @@ def estimate_pair_ionosphere(
     if ref_point is not None:
         ref_row, ref_col = ref_point
         ref_offset_B = float(disp_B[ref_row, ref_col])
+        # If freqB is invalid at the reference pixel, use the median of valid
+        # freqB pixels in progressively larger windows around it.
+        for half in (3, 25, 100, 400):
+            if np.isfinite(ref_offset_B):
+                break
+            r0, r1 = max(0, ref_row - half), min(disp_B.shape[0], ref_row + half + 1)
+            c0, c1 = max(0, ref_col - half), min(disp_B.shape[1], ref_col + half + 1)
+            win = disp_B[r0:r1, c0:c1]
+            win = win[np.isfinite(win) & (win != nodata_B)]
+            if win.size:
+                ref_offset_B = float(np.median(win))
+                logger.warning(
+                    "freqB invalid at reference pixel; using median of %d valid "
+                    "pixels within +/-%d px as the freqB reference offset",
+                    win.size,
+                    half,
+                )
         if not np.isfinite(ref_offset_B):
-            r0 = max(0, ref_row - 3)
-            r1 = min(disp_B.shape[0], ref_row + 4)
-            c0 = max(0, ref_col - 3)
-            c1 = min(disp_B.shape[1], ref_col + 4)
-            ref_offset_B = float(np.nanmean(disp_B[r0:r1, c0:c1]))
+            raise ValueError(
+                "No valid freqB pixels near the reference point; cannot "
+                "re-reference freqB for ionosphere estimation"
+            )
         disp_B = disp_B - ref_offset_B
 
     mask = make_valid_mask(disp_A, disp_B, nodata_A=nodata_A, nodata_B=nodata_B)
