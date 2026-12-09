@@ -2,9 +2,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import h5py
+import numpy as np
 import pytest
 
 from disp_nisar import product
+from disp_nisar._utils import fast_round_mantissa
 from disp_nisar.ionosphere.options import IonosphereOptions
 from disp_nisar.pge_runconfig import RunConfig
 
@@ -272,3 +274,96 @@ def test_identification_polarization_follows_config(tmp_path, polarization):
         grp = hf[product.IDENTIFICATION_GROUP_NAME]
         for name in ("source_data_polarization", "product_data_polarization"):
             assert grp[name][()].decode() == polarization
+
+
+def _make_strip_dsets(hf, shape, **overrides):
+    opts = {
+        "chunks": product.HDF5_OPTS["chunks"],
+        "compression": "gzip",
+        "compression_opts": product.HDF5_OPTS["compression_opts"],
+        "shuffle": True,
+        **overrides,
+    }
+    return (
+        hf.create_dataset("slc", shape, np.complex64, fillvalue=np.nan + 0j, **opts),
+        hf.create_dataset("disp", shape, np.float32, fillvalue=np.nan, **opts),
+    )
+
+
+@pytest.fixture
+def strip_data():
+    # Not a multiple of the 256 chunk size, so there are edge chunks in both axes
+    shape = (700, 530)
+    rng = np.random.default_rng(0)
+    slc = (rng.standard_normal(shape) + 1j * rng.standard_normal(shape)).astype(
+        np.complex64
+    )
+    slc[100:300, 200:400] = np.nan
+    disp = rng.random(shape).astype(np.float32)
+    fast_round_mantissa(slc, keep_bits=10)
+    fast_round_mantissa(disp, keep_bits=10)
+    return shape, slc, disp
+
+
+@pytest.mark.parametrize("num_threads", [1, 3])
+def test_fill_strips_matches_h5py_write(tmp_path, strip_data, num_threads):
+    """Parallel direct-chunk writing stores the same chunks h5py would."""
+    shape, slc, disp = strip_data
+    with h5py.File(tmp_path / "ref.h5", "w") as hf:
+        a, b = _make_strip_dsets(hf, shape)
+        a[:] = slc
+        b[:] = disp
+    with h5py.File(tmp_path / "new.h5", "w") as hf:
+        a, b = _make_strip_dsets(hf, shape)
+        product._fill_strips(
+            (a, b),
+            read_strip=lambda rows: (slc[rows].copy(), disp[rows].copy()),
+            shape=shape,
+            strip_rows=300,  # rounded up to 512; 2 strips with a partial last
+            num_threads=num_threads,
+        )
+
+    with h5py.File(tmp_path / "ref.h5") as ref, h5py.File(tmp_path / "new.h5") as new:
+        for name, expected in (("slc", slc), ("disp", disp)):
+            np.testing.assert_array_equal(
+                new[name][:].view(np.uint8), expected.view(np.uint8)
+            )
+            for chunk in ref[name].iter_chunks():
+                offset = (chunk[0].start, chunk[1].start)
+                assert (
+                    new[name].id.read_direct_chunk(offset)[1]
+                    == ref[name].id.read_direct_chunk(offset)[1]
+                )
+
+
+def test_fill_strips_falls_back_for_other_filters(tmp_path, strip_data):
+    shape, slc, disp = strip_data
+    with h5py.File(tmp_path / "fallback.h5", "w") as hf:
+        a, b = _make_strip_dsets(hf, shape, compression_opts=1)
+        product._fill_strips(
+            (a, b),
+            read_strip=lambda rows: (slc[rows].copy(), disp[rows].copy()),
+            shape=shape,
+        )
+        np.testing.assert_array_equal(a[:].view(np.uint8), slc.view(np.uint8))
+        np.testing.assert_array_equal(b[:].view(np.uint8), disp.view(np.uint8))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+@pytest.mark.parametrize("keep_bits", [5, 10])
+def test_fast_round_mantissa_matches_dolphin(dtype, keep_bits):
+    from dolphin.io import round_mantissa
+
+    rng = np.random.default_rng(1)
+    arr = rng.standard_normal((50, 70)).astype(dtype)
+    if np.iscomplexobj(arr):
+        arr = arr + 1j * rng.standard_normal((50, 70)).astype(np.float32)
+        arr = arr.astype(dtype)
+    arr[0, :3] = np.nan
+    arr[1, :2] = 0
+    arr[2, 0] = np.inf
+    expected = arr.copy()
+    round_mantissa(expected, keep_bits=keep_bits)
+    fast_round_mantissa(arr, keep_bits=keep_bits)
+    view = np.uint32 if dtype == np.float32 else np.uint64
+    np.testing.assert_array_equal(arr.view(view), expected.view(view))

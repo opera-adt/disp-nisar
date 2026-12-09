@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from multiprocessing import get_context
 from pathlib import Path
 
+import numba
 import numpy as np
 import shapely.ops
 import xarray as xr
@@ -26,6 +27,33 @@ from ._streaming import open_h5_file
 logger = logging.getLogger(__name__)
 
 gdal.UseExceptions()
+
+
+@numba.njit
+def _round_bits_inplace(x: np.ndarray, mask_bits: int) -> None:
+    """Round-to-nearest-even the low `mask_bits` of int32-viewed float32 values."""
+    mask = (np.int32(-1) >> mask_bits) << mask_bits
+    half_quantum = (np.int32(1) << (mask_bits - 1)) - 1
+    for i in range(x.size):
+        v = x[i]
+        v += ((v >> mask_bits) & 1) + half_quantum
+        x[i] = v & mask
+
+
+def fast_round_mantissa(z: np.ndarray, keep_bits: int = 10) -> None:
+    """Zero out mantissa bits of a float32/complex64 array in place.
+
+    Gives the same result as `dolphin.io.round_mantissa`, in one pass with no
+    temporaries (much faster on large strips). Other dtypes use dolphin's version.
+    """
+    if z.dtype not in (np.float32, np.complex64) or not z.flags.c_contiguous:
+        io.round_mantissa(z, keep_bits=keep_bits)
+        return
+    if not 0 <= keep_bits < 23:
+        io.round_mantissa(z, keep_bits=keep_bits)  # keeps its own validation
+        return
+    as_int = z.view(np.float32).reshape(-1).view(np.int32)
+    _round_bits_inplace(as_int, 23 - keep_bits)
 
 
 def _update_snaphu_conncomps(

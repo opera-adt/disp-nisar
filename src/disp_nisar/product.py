@@ -5,9 +5,12 @@ from __future__ import annotations
 import datetime
 import gc
 import logging
+import os
 import subprocess
 import tempfile
+import zlib
 from collections.abc import Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
 from multiprocessing import get_context
 from pathlib import Path
@@ -45,7 +48,7 @@ from ._common import (
 from ._masking import combine_gslc_masks, mask_on_grid, read_gslc_exception_mask
 from ._reference import ReferencePoint
 from ._streaming import open_h5_file
-from ._utils import extract_footprint
+from ._utils import extract_footprint, fast_round_mantissa
 from .browse_image import make_browse_image_from_arr
 from .pge_runconfig import AlgorithmParameters, RunConfig
 from .product_info import DISPLACEMENT_PRODUCTS, ProductInfo
@@ -2001,26 +2004,25 @@ def process_compressed_slc(info: CompressedSLCInfo) -> Path:
                 "grid_mapping": grid_mapping_dset_name,
             })
 
-    # Fill both datasets one strip at a time using iter_blocks
-    slc_dset_path = f"{group_name}/{dset_name}"
-    disp_dset_path = f"{group_name}/{dispersion_dset_name}"
-    with h5py.File(outname, "a") as hf:
-        slc_dset = hf[slc_dset_path]
-        disp_dset = hf[disp_dset_path]
-        for row_slice, _col_slice in io.iter_blocks(shape, block_shape=(512, xsize)):
-            # Band 1: complex SLC; COMPASS used `truncate_mantissa` default, 10 bits
-            slc_block = io.load_gdal(comp_slc_file, band=1, rows=row_slice).astype(
-                np.complex64
-            )
-            round_mantissa(slc_block, keep_bits=10)
-            slc_dset[row_slice, :] = slc_block
+    # Fill both datasets one strip at a time. Strips are read (and bit-rounded) in
+    # a background thread while the previous strip is compressed and written.
+    def _read_strip(row_slice: slice) -> tuple[np.ndarray, np.ndarray]:
+        # Band 1: complex SLC; COMPASS used `truncate_mantissa` default, 10 bits
+        slc_block = io.load_gdal(comp_slc_file, band=1, rows=row_slice).astype(
+            np.complex64
+        )
+        fast_round_mantissa(slc_block, keep_bits=10)
+        # Band 2: amplitude dispersion
+        disp_block = io.load_gdal(comp_slc_file, band=2, rows=row_slice).real.astype(
+            np.float32
+        )
+        fast_round_mantissa(disp_block, keep_bits=10)
+        return slc_block, disp_block
 
-            # Band 2: amplitude dispersion
-            disp_block = io.load_gdal(
-                comp_slc_file, band=2, rows=row_slice
-            ).real.astype(np.float32)
-            round_mantissa(disp_block, keep_bits=10)
-            disp_dset[row_slice, :] = disp_block
+    with h5py.File(outname, "a") as hf:
+        slc_dset = hf[f"{group_name}/{dset_name}"]
+        disp_dset = hf[f"{group_name}/{dispersion_dset_name}"]
+        _fill_strips((slc_dset, disp_dset), read_strip=_read_strip, shape=shape)
 
     if mask_file is not None:
         import rioxarray
@@ -2045,6 +2047,113 @@ def process_compressed_slc(info: CompressedSLCInfo) -> Path:
     copy_cslc_metadata_to_compressed(opera_cslc_file, outname, frequency=frequency)
 
     return outname
+
+
+def _can_write_chunks_directly(dset: h5py.Dataset) -> bool:
+    """Whether `dset` uses exactly the shuffle + gzip(4) pipeline we replicate."""
+    return (
+        dset.chunks is not None
+        and dset.compression == "gzip"
+        and dset.compression_opts == HDF5_OPTS["compression_opts"]
+        and bool(dset.shuffle)
+        and not dset.fletcher32
+        and not dset.scaleoffset
+    )
+
+
+def _shuffle_deflate(chunk: np.ndarray, level: int) -> bytes:
+    """Apply HDF5's shuffle filter followed by deflate to one full chunk."""
+    itemsize = chunk.dtype.itemsize
+    shuffled = np.ascontiguousarray(
+        np.ascontiguousarray(chunk).view(np.uint8).reshape(-1, itemsize).T
+    )
+    return zlib.compress(shuffled, level)
+
+
+def _fill_strips(
+    dsets: Sequence[h5py.Dataset],
+    read_strip: Any,
+    shape: tuple[int, int],
+    strip_rows: int = 512,
+    num_threads: Optional[int] = None,
+) -> None:
+    """Fill `dsets` with `read_strip(row_slice)` one strip of rows at a time.
+
+    Reading the next strip happens in a background thread, and the chunks of the
+    current strip are shuffled/deflated in a thread pool (zlib releases the GIL)
+    then stored with `write_direct_chunk`. The result is the same gzip(4)+shuffle
+    data HDF5 would write itself. Datasets whose filters differ from that are
+    written the normal h5py way (still with the background reading).
+
+    Parameters
+    ----------
+    dsets : Sequence[h5py.Dataset]
+        Datasets to fill, in the order `read_strip` returns arrays. They must all
+        have the same chunk shape.
+    read_strip : Callable[[slice], tuple[np.ndarray, ...]]
+        Returns one 2D array per dataset for the given rows (all columns).
+    shape : tuple[int, int]
+        (rows, cols) of the datasets.
+    strip_rows : int
+        Rows per strip; rounded up to a multiple of the chunk height.
+    num_threads : int, optional
+        Threads for compression. Default is min(8, available CPUs).
+
+    """
+    nrows, ncols = shape
+    chunk_rows, chunk_cols = dsets[0].chunks if dsets[0].chunks else (1, 1)
+    strip_rows = -(-strip_rows // chunk_rows) * chunk_rows
+    direct = all(
+        _can_write_chunks_directly(d) and d.chunks == dsets[0].chunks for d in dsets
+    )
+    if num_threads is None:
+        try:
+            num_threads = len(os.sched_getaffinity(0))
+        except AttributeError:
+            num_threads = os.cpu_count() or 1
+        num_threads = min(8, num_threads)
+    level = HDF5_OPTS["compression_opts"]
+
+    def _compress_job(args: tuple[np.ndarray, int, int, Any]) -> tuple[int, int, bytes]:
+        arr, r, c, fill = args
+        block = arr[r : r + chunk_rows, c : c + chunk_cols]
+        if block.shape != (chunk_rows, chunk_cols):
+            # Edge chunks are stored at full size, padded with the fill value
+            padded = np.full((chunk_rows, chunk_cols), fill, dtype=arr.dtype)
+            padded[: block.shape[0], : block.shape[1]] = block
+            block = padded
+        return r, c, _shuffle_deflate(block, level)
+
+    row_slices = [
+        slice(r0, min(r0 + strip_rows, nrows)) for r0 in range(0, nrows, strip_rows)
+    ]
+    with (
+        ThreadPoolExecutor(max_workers=1) as reader,
+        ThreadPoolExecutor(max_workers=num_threads) as compressor,
+    ):
+        pending = reader.submit(read_strip, row_slices[0]) if row_slices else None
+        for i, row_slice in enumerate(row_slices):
+            assert pending is not None
+            arrays = pending.result()
+            # Start reading the next strip while this one is compressed + written
+            pending = (
+                reader.submit(read_strip, row_slices[i + 1])
+                if i + 1 < len(row_slices)
+                else None
+            )
+            for dset, arr in zip(dsets, arrays, strict=True):
+                if not direct:
+                    dset[row_slice, :] = arr
+                    continue
+                fill = dset.fillvalue
+                jobs = [
+                    (arr, r, c, fill)
+                    for r in range(0, arr.shape[0], chunk_rows)
+                    for c in range(0, ncols, chunk_cols)
+                ]
+                for r, c, data in compressor.map(_compress_job, jobs):
+                    dset.id.write_direct_chunk((row_slice.start + r, c), data)
+            del arrays
 
 
 def _copy_hdf5_dsets(
