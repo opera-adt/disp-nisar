@@ -128,6 +128,259 @@ def run(
         cfg.cslc_file_list[0],
     )
 
+    _prepare_masks(
+        cfg,
+        pge_runconfig,
+        frequency=(
+            pge_runconfig.input_file_group.frequency
+            if isinstance(pge_runconfig.input_file_group.frequency, str)
+            else pge_runconfig.input_file_group.frequency.value
+        ),
+        use_qfsp_mask=use_qfsp_mask,
+    )
+
+    # Build a layover/shadow mask from the GSLC radarGrid datacubes + DEM.
+    # This replaces the OPERA-CSLC nodata-mask path (which doesn't apply to
+    # NISAR) and gives wrapped_phase a real per-frame mask.
+    dem_file = pge_runconfig.dynamic_ancillary_file_group.dem_file
+    if dem_file is not None and not cfg.layover_shadow_mask_files:
+        from disp_nisar._geometry import prepare_geometry_layers
+
+        geometry_dir = cfg.work_directory / "geometry"
+        try:
+            template_raster = _build_frame_template(
+                first_non_compressed,
+                frequency=(
+                    pge_runconfig.input_file_group.frequency
+                    if isinstance(pge_runconfig.input_file_group.frequency, str)
+                    else pge_runconfig.input_file_group.frequency.value
+                ),
+                output_path=geometry_dir / "frame_template.tif",
+            )
+            geometry_layers = prepare_geometry_layers(
+                gslc_path=first_non_compressed,
+                dem_path=dem_file,
+                output_dir=geometry_dir,
+                template_raster=template_raster,
+                n_workers=cfg.worker_settings.n_parallel_bursts or 4,
+            )
+            cfg.layover_shadow_mask_files = [geometry_layers["layover_shadow_mask"]]
+            cfg.correction_options.geometry_files = [
+                geometry_layers["incidence_angle"],
+                geometry_layers["los_east"],
+                geometry_layers["los_north"],
+            ]
+            logger.info(
+                f"Layover/shadow mask: {geometry_layers['layover_shadow_mask']}"
+            )
+        except Exception as e:
+            logger.warning(
+                f"Failed to prepare layover/shadow mask: {e}; continuing without it"
+            )
+    elif dem_file is None:
+        logger.info(
+            "No DEM provided in dynamic_ancillary_file_group; skipping layover/shadow"
+            " mask generation"
+        )
+
+    if any("compressed" in f.name.lower() for f in cfg.cslc_file_list):
+        # If we are passed Compressed SLCs, combine the old amplitudes with the
+        # current real SLCs for a better estimate of amplitude dispersion for PS/SHPs
+        logger.info("Combining old amplitudes with current SLCs")
+        combined_dispersion_files, combined_mean_files = precompute_ps(cfg=cfg)
+        cfg.amplitude_dispersion_files = combined_dispersion_files
+        cfg.amplitude_mean_files = combined_mean_files
+    else:
+        # This is the first ministack: The amplitude estimation will be weak.
+        # Drop the PS threshold to a conservative number to avoid false positives
+        cfg.ps_options.amp_dispersion_threshold = 0.15
+
+    # Run dolphin's displacement workflow
+    # Note: For NISAR, there's no stitching needed since it's one huge frame
+    out_paths = run_displacement(cfg=cfg, debug=debug, raise_on_empty=False)
+
+    assert out_paths.timeseries_paths is not None
+    assert out_paths.timeseries_residual_paths is not None
+
+    # The block outputs have been stitched into full-frame rasters; everything
+    # downstream (timeseries, ionosphere, create_products) reads those.
+    # _prune_block_dirs(cfg.work_directory)
+
+    # Handle forward mode re-referencing
+    is_forward = pge_runconfig.primary_executable.product_type == "DISP_NISAR_FORWARD"
+    # `forward_redo_reference: false` arrives here as dolphin's anchor flag.
+    anchored = getattr(cfg.interferogram_network, "compressed_reference_anchor", False)
+    if is_forward and anchored:
+        logger.info("Keeping the time series referenced to the compressed SLC epoch")
+    elif is_forward:
+        from dolphin.timeseries import _redo_reference
+
+        logger.info(f"Re-referencing time series rasters {out_paths.timeseries_paths}")
+        logger.info(f"Setting output reference to {second_to_last_date}")
+        final_ts_paths, final_residual_paths = _redo_reference(
+            out_paths.timeseries_paths,
+            out_paths.timeseries_residual_paths,
+            second_to_last_date,
+            bad_pixel_mask=np.ma.nomask,
+        )
+        out_paths.timeseries_paths = final_ts_paths
+        out_paths.timeseries_residual_paths = final_residual_paths
+
+    # Preserve the full network before product-date filtering.
+    full_out_paths = out_paths
+
+    # Filter by last processed date
+    if last_processed := pge_runconfig.input_file_group.last_processed:
+        logger.info(f"Filtering outputs before {last_processed}")
+        logger.info(f"Before filtering: {len(out_paths.timeseries_paths)} outputs")
+        out_paths = _filter_before_last_processed(out_paths, last_processed)
+        logger.info(f"After filtering: {len(out_paths.timeseries_paths)} outputs")
+
+    # Obtain wavelength based on frequency
+    wavelength = _frequency_to_wavelength(
+        pge_runconfig.input_file_group.frequency, first_non_compressed
+    )
+
+    # IONOSPHERE
+    if main_diff_options is not None:
+        out_paths.ionospheric_corrections = _run_main_diff_workflow(
+            cfg,
+            pge_runconfig,
+            full_out_paths,
+            out_paths.timeseries_paths,
+            main_diff_options,
+            debug,
+        )
+    elif not pge_runconfig.dynamic_ancillary_file_group.gunw_files:
+        from disp_nisar.ionosphere import (
+            get_center_frequencies,
+            run_ionosphere_estimation,
+        )
+
+        # if GUNW are not specified, run splitspectrum based on freq.A/B
+        # load algorithm_ionosphere_parameters.yaml for freq.B
+        cfg_freqB = pge_runconfig.to_workflow(
+            frequency="frequencyB", scratch_suffix="_freqB"
+        )
+        # Mirror freqA spatial extent so freqB processes the same area
+        # pge_runconfig.py:521-523 always overwrites bounds from the frame_id lookup
+        cfg_freqB.output_options.bounds = cfg.output_options.bounds
+        cfg_freqB.output_options.bounds_epsg = cfg.output_options.bounds_epsg
+        cfg_freqB.output_options.epsg = cfg.output_options.epsg
+        # Do NOT pass the freqA (row, col) to freqB: freqB is on a different grid
+        # (different stride/posting), so the same indices point to a different
+        # place on the ground (and can land on an all-NaN area, which zeroes the
+        # whole freqB timeseries). Let dolphin pick a valid freqB reference;
+        # `estimate_pair_ionosphere` re-references freqB to the freqA reference
+        # point geographically after resampling onto the freqA grid.
+        cfg_freqB.timeseries_options.reference_point = None
+
+        # Build the GSLC/QFSP/water masks on the freqB grid (same steps as freqA)
+        _prepare_masks(
+            cfg_freqB,
+            pge_runconfig,
+            frequency="frequencyB",
+            use_qfsp_mask=use_qfsp_mask,
+        )
+
+        # Note: implement and test carying compressed slcs
+        # with forward/historical mode, for workflow with freqB
+        # probably keep it same as freqA to keep it consistent
+        out_paths_freqB = run_displacement(
+            cfg=cfg_freqB, debug=debug, raise_on_empty=False
+        )
+
+        assert out_paths_freqB.timeseries_paths is not None
+        assert out_paths_freqB.timeseries_residual_paths is not None
+
+        if pge_runconfig.primary_executable.product_type == "DISP_NISAR_FORWARD":
+            from dolphin.timeseries import _redo_reference
+
+            logger.info(
+                f"Re-referencing time series rasters {out_paths_freqB.timeseries_paths}"
+            )
+            logger.info(f"Setting output reference to {second_to_last_date}")
+            _redo_reference(
+                out_paths_freqB.timeseries_paths,
+                out_paths_freqB.timeseries_residual_paths,
+                second_to_last_date,
+                bad_pixel_mask=np.ma.nomask,
+            )
+
+        # freqB only feeds split-spectrum ionosphere via its timeseries (built
+        # from the stitched result) and its compressed SLCs are not carried
+        # forward, so clear its per-block trees entirely.
+        # _prune_block_dirs(cfg_freqB.work_directory)
+
+        # Run split-spectrum ionosphere estimation for freq.B and freq.A
+        # use runconfigs as input to run_ionosphere_estimation.
+        f_A, f_B = get_center_frequencies(first_non_compressed)
+        out_paths.ionospheric_corrections = [
+            iono_path
+            for _, iono_path, _ in run_ionosphere_estimation(
+                ts_dir_A=cfg.work_directory / "timeseries",  # TODO: use out_paths
+                ts_dir_B=cfg_freqB.work_directory / "timeseries",
+                out_dir=cfg.work_directory / "ionosphere",
+                output_timeseries_paths=out_paths.timeseries_paths,
+                f_A=f_A,
+                f_B=f_B,
+                smooth_sigma=5.0,  # expose smoothing as a parameter.
+            )
+        ]
+    else:
+        # Read the ionosphere phase screen for timeseries from GUNW files
+        out_paths.ionospheric_corrections = get_ionosphere_phase_screen(
+            pge_runconfig.dynamic_ancillary_file_group.gunw_files,
+            out_paths.timeseries_paths,
+            frequency=pge_runconfig.input_file_group.frequency,
+            polarization=pge_runconfig.input_file_group.polarization,
+        )
+
+    # The displacement workflows (freqA above, and freqB for split-spectrum)
+    # have now consumed the input SLC arrays. create_products only reads
+    # metadata/coordinates, so reclaim disk by stripping the heavy SLC pixel
+    # arrays from any GSLCs we staged (user-provided originals are left alone).
+    polarization = pge_runconfig.input_file_group.polarization
+    if not isinstance(polarization, str):
+        polarization = polarization.value
+    trim_staged_slc_arrays(
+        cfg.cslc_file_list,
+        stage_dir=pge_runconfig.product_path_group.scratch_path / "stage_inputs",
+        frequencies=("frequencyA", "frequencyB"),
+        polarization=polarization,
+    )
+
+    # Note: move correcting nominal displacement with ionosphere inside the
+    # create_products function, or just pulling it out from iono_corrected dir
+    create_products(
+        out_paths=out_paths,
+        cfg=cfg,
+        pge_runconfig=pge_runconfig,
+        wavelength=wavelength,
+        processing_start_datetime=processing_start_datetime,
+    )
+
+    logger.info(f"Product type: {pge_runconfig.primary_executable.product_type}")
+    logger.info(f"Product version: {pge_runconfig.product_path_group.product_version}")
+    max_mem = get_max_memory_usage(units="GB")
+    logger.info(f"Maximum memory usage: {max_mem:.2f} GB")
+    logger.info(f"Config file dolphin version: {cfg._dolphin_version}")
+    logger.info(f"Current running disp_nisar version: {__version__}")
+
+
+def _prepare_masks(
+    cfg: DisplacementWorkflow,
+    pge_runconfig: RunConfig,
+    frequency: str,
+    use_qfsp_mask: bool,
+) -> None:
+    """Build the GSLC/QFSP/water masks for `frequency` and set `cfg.mask_file`.
+
+    The masks are created on the grid of `frequency` (using the strides of
+    `cfg.output_options`) and written in `cfg.work_directory`.
+    """
+    cfg.work_directory.mkdir(exist_ok=True, parents=True)
+
     # Create GSLC mask first (in native GSLC CRS - UTM).
     # The mask differs between acquisitions, so combine the masks of all the inputs
     # (real GSLCs, and the compressed SLCs, which store the mask of what they cover).
@@ -138,11 +391,7 @@ def run(
         cfg.cslc_file_list, key=lambda f: "compressed" in f.name.lower()
     )
     strides_dict = cfg.output_options.strides.model_dump()
-    mask_frequency = (
-        pge_runconfig.input_file_group.frequency
-        if isinstance(pge_runconfig.input_file_group.frequency, str)
-        else pge_runconfig.input_file_group.frequency.value
-    )
+    mask_frequency = frequency
     mask_strides = (strides_dict["y"], strides_dict["x"])
 
     try:
@@ -228,226 +477,6 @@ def run(
     elif masks_to_combine:
         cfg.mask_file = masks_to_combine[0]
         logger.info("Using %s for unwrapping", masks_to_combine[0].name)
-
-    # Build a layover/shadow mask from the GSLC radarGrid datacubes + DEM.
-    # This replaces the OPERA-CSLC nodata-mask path (which doesn't apply to
-    # NISAR) and gives wrapped_phase a real per-frame mask.
-    dem_file = pge_runconfig.dynamic_ancillary_file_group.dem_file
-    if dem_file is not None and not cfg.layover_shadow_mask_files:
-        from disp_nisar._geometry import prepare_geometry_layers
-
-        geometry_dir = cfg.work_directory / "geometry"
-        try:
-            template_raster = _build_frame_template(
-                first_non_compressed,
-                frequency=(
-                    pge_runconfig.input_file_group.frequency
-                    if isinstance(pge_runconfig.input_file_group.frequency, str)
-                    else pge_runconfig.input_file_group.frequency.value
-                ),
-                output_path=geometry_dir / "frame_template.tif",
-            )
-            geometry_layers = prepare_geometry_layers(
-                gslc_path=first_non_compressed,
-                dem_path=dem_file,
-                output_dir=geometry_dir,
-                template_raster=template_raster,
-                n_workers=cfg.worker_settings.n_parallel_bursts or 4,
-            )
-            cfg.layover_shadow_mask_files = [geometry_layers["layover_shadow_mask"]]
-            cfg.correction_options.geometry_files = [
-                geometry_layers["incidence_angle"],
-                geometry_layers["los_east"],
-                geometry_layers["los_north"],
-            ]
-            logger.info(
-                f"Layover/shadow mask: {geometry_layers['layover_shadow_mask']}"
-            )
-        except Exception as e:
-            logger.warning(
-                f"Failed to prepare layover/shadow mask: {e}; continuing without it"
-            )
-    elif dem_file is None:
-        logger.info(
-            "No DEM provided in dynamic_ancillary_file_group; skipping layover/shadow"
-            " mask generation"
-        )
-
-    if any("compressed" in f.name.lower() for f in cfg.cslc_file_list):
-        # If we are passed Compressed SLCs, combine the old amplitudes with the
-        # current real SLCs for a better estimate of amplitude dispersion for PS/SHPs
-        logger.info("Combining old amplitudes with current SLCs")
-        combined_dispersion_files, combined_mean_files = precompute_ps(cfg=cfg)
-        cfg.amplitude_dispersion_files = combined_dispersion_files
-        cfg.amplitude_mean_files = combined_mean_files
-    else:
-        # This is the first ministack: The amplitude estimation will be weak.
-        # Drop the PS threshold to a conservative number to avoid false positives
-        cfg.ps_options.amp_dispersion_threshold = 0.15
-
-    # Run dolphin's displacement workflow
-    # Note: For NISAR, there's no stitching needed since it's one huge frame
-    out_paths = run_displacement(cfg=cfg, debug=debug, raise_on_empty=False)
-
-    assert out_paths.timeseries_paths is not None
-    assert out_paths.timeseries_residual_paths is not None
-
-    # The block outputs have been stitched into full-frame rasters; everything
-    # downstream (timeseries, ionosphere, create_products) reads those.
-    _prune_block_dirs(cfg.work_directory)
-
-    # Handle forward mode re-referencing
-    is_forward = pge_runconfig.primary_executable.product_type == "DISP_NISAR_FORWARD"
-    # `forward_redo_reference: false` arrives here as dolphin's anchor flag.
-    anchored = getattr(cfg.interferogram_network, "compressed_reference_anchor", False)
-    if is_forward and anchored:
-        logger.info("Keeping the time series referenced to the compressed SLC epoch")
-    elif is_forward:
-        from dolphin.timeseries import _redo_reference
-
-        logger.info(f"Re-referencing time series rasters {out_paths.timeseries_paths}")
-        logger.info(f"Setting output reference to {second_to_last_date}")
-        final_ts_paths, final_residual_paths = _redo_reference(
-            out_paths.timeseries_paths,
-            out_paths.timeseries_residual_paths,
-            second_to_last_date,
-            bad_pixel_mask=np.ma.nomask,
-        )
-        out_paths.timeseries_paths = final_ts_paths
-        out_paths.timeseries_residual_paths = final_residual_paths
-
-    # Preserve the full network before product-date filtering.
-    full_out_paths = out_paths
-
-    # Filter by last processed date
-    if last_processed := pge_runconfig.input_file_group.last_processed:
-        logger.info(f"Filtering outputs before {last_processed}")
-        logger.info(f"Before filtering: {len(out_paths.timeseries_paths)} outputs")
-        out_paths = _filter_before_last_processed(out_paths, last_processed)
-        logger.info(f"After filtering: {len(out_paths.timeseries_paths)} outputs")
-
-    # Obtain wavelength based on frequency
-    wavelength = _frequency_to_wavelength(
-        pge_runconfig.input_file_group.frequency, first_non_compressed
-    )
-
-    # IONOSPHERE
-    if main_diff_options is not None:
-        out_paths.ionospheric_corrections = _run_main_diff_workflow(
-            cfg,
-            pge_runconfig,
-            full_out_paths,
-            out_paths.timeseries_paths,
-            main_diff_options,
-            debug,
-        )
-    elif not pge_runconfig.dynamic_ancillary_file_group.gunw_files:
-        from disp_nisar.ionosphere import (
-            get_center_frequencies,
-            run_ionosphere_estimation,
-        )
-
-        # if GUNW are not specified, run splitspectrum based on freq.A/B
-        # load algorithm_ionosphere_parameters.yaml for freq.B
-        cfg_freqB = pge_runconfig.to_workflow(
-            frequency="frequencyB", scratch_suffix="_freqB"
-        )
-        # Mirror freqA spatial extent so freqB processes the same area
-        # pge_runconfig.py:521-523 always overwrites bounds from the frame_id lookup
-        cfg_freqB.output_options.bounds = cfg.output_options.bounds
-        cfg_freqB.output_options.bounds_epsg = cfg.output_options.bounds_epsg
-        cfg_freqB.output_options.epsg = cfg.output_options.epsg
-        # Do NOT pass the freqA (row, col) to freqB: freqB is on a different grid
-        # (different stride/posting), so the same indices point to a different
-        # place on the ground (and can land on an all-NaN area, which zeroes the
-        # whole freqB timeseries). Let dolphin pick a valid freqB reference;
-        # `estimate_pair_ionosphere` re-references freqB to the freqA reference
-        # point geographically after resampling onto the freqA grid.
-        cfg_freqB.timeseries_options.reference_point = None
-
-        # Note: implement and test carying compressed slcs
-        # with forward/historical mode, for workflow with freqB
-        # probably keep it same as freqA to keep it consistent
-        out_paths_freqB = run_displacement(
-            cfg=cfg_freqB, debug=debug, raise_on_empty=False
-        )
-
-        assert out_paths_freqB.timeseries_paths is not None
-        assert out_paths_freqB.timeseries_residual_paths is not None
-
-        if pge_runconfig.primary_executable.product_type == "DISP_NISAR_FORWARD":
-            from dolphin.timeseries import _redo_reference
-
-            logger.info(
-                f"Re-referencing time series rasters {out_paths_freqB.timeseries_paths}"
-            )
-            logger.info(f"Setting output reference to {second_to_last_date}")
-            _redo_reference(
-                out_paths_freqB.timeseries_paths,
-                out_paths_freqB.timeseries_residual_paths,
-                second_to_last_date,
-                bad_pixel_mask=np.ma.nomask,
-            )
-
-        # freqB only feeds split-spectrum ionosphere via its timeseries (built
-        # from the stitched result) and its compressed SLCs are not carried
-        # forward, so clear its per-block trees entirely.
-        _prune_block_dirs(cfg_freqB.work_directory)
-
-        # Run split-spectrum ionosphere estimation for freq.B and freq.A
-        # use runconfigs as input to run_ionosphere_estimation.
-        f_A, f_B = get_center_frequencies(first_non_compressed)
-        out_paths.ionospheric_corrections = [
-            iono_path
-            for _, iono_path, _ in run_ionosphere_estimation(
-                ts_dir_A=cfg.work_directory / "timeseries",  # TODO: use out_paths
-                ts_dir_B=cfg_freqB.work_directory / "timeseries",
-                out_dir=cfg.work_directory / "ionosphere",
-                output_timeseries_paths=out_paths.timeseries_paths,
-                f_A=f_A,
-                f_B=f_B,
-                smooth_sigma=5.0,  # expose smoothing as a parameter.
-            )
-        ]
-    else:
-        # Read the ionosphere phase screen for timeseries from GUNW files
-        out_paths.ionospheric_corrections = get_ionosphere_phase_screen(
-            pge_runconfig.dynamic_ancillary_file_group.gunw_files,
-            out_paths.timeseries_paths,
-            frequency=pge_runconfig.input_file_group.frequency,
-            polarization=pge_runconfig.input_file_group.polarization,
-        )
-
-    # The displacement workflows (freqA above, and freqB for split-spectrum)
-    # have now consumed the input SLC arrays. create_products only reads
-    # metadata/coordinates, so reclaim disk by stripping the heavy SLC pixel
-    # arrays from any GSLCs we staged (user-provided originals are left alone).
-    polarization = pge_runconfig.input_file_group.polarization
-    if not isinstance(polarization, str):
-        polarization = polarization.value
-    trim_staged_slc_arrays(
-        cfg.cslc_file_list,
-        stage_dir=pge_runconfig.product_path_group.scratch_path / "stage_inputs",
-        frequencies=("frequencyA", "frequencyB"),
-        polarization=polarization,
-    )
-
-    # Note: move correcting nominal displacement with ionosphere inside the
-    # create_products function, or just pulling it out from iono_corrected dir
-    create_products(
-        out_paths=out_paths,
-        cfg=cfg,
-        pge_runconfig=pge_runconfig,
-        wavelength=wavelength,
-        processing_start_datetime=processing_start_datetime,
-    )
-
-    logger.info(f"Product type: {pge_runconfig.primary_executable.product_type}")
-    logger.info(f"Product version: {pge_runconfig.product_path_group.product_version}")
-    max_mem = get_max_memory_usage(units="GB")
-    logger.info(f"Maximum memory usage: {max_mem:.2f} GB")
-    logger.info(f"Config file dolphin version: {cfg._dolphin_version}")
-    logger.info(f"Current running disp_nisar version: {__version__}")
 
 
 def _get_main_diff_options(
@@ -556,7 +585,7 @@ def _run_main_diff_workflow(
         unwrap_options=cfg_b.unwrap_options,
         options=options,
     )
-    _prune_block_dirs(cfg_b.work_directory)
+    # _prune_block_dirs(cfg_b.work_directory)
     return result
 
 
