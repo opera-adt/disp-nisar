@@ -543,15 +543,8 @@ def _run_main_diff_workflow(
             "main_diff requires snaphu or whirlwind in the frequencyB "
             f"algorithm file; received {method!r}"
         )
-    # Build the GSLC/QFSP/water masks on the freqB grid (same steps as freqA)
-    _prepare_masks(
-        cfg_b,
-        pge_runconfig,
-        frequency="frequencyB",
-        use_qfsp_mask=AlgorithmParameters.from_yaml(
-            pge_runconfig.dynamic_ancillary_file_group.algorithm_parameters_file
-        ).use_qfsp_mask,
-    )
+    # Reuse the prepared binary mask, not the raw water-distance ancillary.
+    cfg_b.mask_file = cfg.mask_file
     cfg_b.unwrap_options.run_unwrap = False
     cfg_b.timeseries_options.run_inversion = False
     cfg_b.timeseries_options.run_velocity = False
