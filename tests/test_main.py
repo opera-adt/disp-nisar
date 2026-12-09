@@ -141,7 +141,9 @@ class _Workflow(SimpleNamespace):
 @pytest.fixture
 def main_diff_run(monkeypatch):
     """Stub the expensive stages, recording what the workflow hands them."""
-    seen = SimpleNamespace(cfg_b=_Workflow(), estimation=None, displacement=None)
+    seen = SimpleNamespace(
+        cfg_b=_Workflow(), estimation=None, displacement=None, masks=None
+    )
     outputs_b = SimpleNamespace(
         stitched_ifg_paths=["b.int.tif"],
         stitched_cor_paths=["b.cor.tif"],
@@ -156,7 +158,17 @@ def main_diff_run(monkeypatch):
         seen.estimation = kwargs
         return ["correction.tif"]
 
+    def prepare_masks(cfg, pge_runconfig, frequency, use_qfsp_mask):
+        seen.masks = (cfg, frequency, use_qfsp_mask)
+        cfg.mask_file = "freqB_prepared_mask.tif"
+
     monkeypatch.setattr(main, "run_displacement", run_displacement)
+    monkeypatch.setattr(main, "_prepare_masks", prepare_masks)
+    monkeypatch.setattr(
+        main.AlgorithmParameters,
+        "from_yaml",
+        lambda _path: SimpleNamespace(use_qfsp_mask=True),
+    )
     monkeypatch.setattr(main, "_prune_block_dirs", lambda _path: 0)
     monkeypatch.setattr(
         main, "read_reference_point", lambda _path: SimpleNamespace(row=7, col=9)
@@ -180,7 +192,12 @@ def _run_workflow(seen, gslcs=("g_20260101.h5", "g_20260113.h5"), products=None)
         mask_file="prepared_mask.tif",
         work_directory=Path("scratch"),
     )
-    pge_runconfig = SimpleNamespace(to_workflow=lambda **_kwargs: seen.cfg_b)
+    pge_runconfig = SimpleNamespace(
+        to_workflow=lambda **_kwargs: seen.cfg_b,
+        dynamic_ancillary_file_group=SimpleNamespace(
+            algorithm_parameters_file="algo.yaml"
+        ),
+    )
     full_outputs = SimpleNamespace(
         stitched_ifg_paths=["a.int.tif"],
         stitched_cor_paths=["a.cor.tif"],
@@ -204,8 +221,9 @@ def test_main_diff_workflow_stops_frequency_b_at_stitched_ifgs(main_diff_run):
     assert cfg_b.unwrap_options.run_unwrap is False
     assert cfg_b.timeseries_options.run_inversion is False
     assert cfg_b.timeseries_options.run_velocity is False
-    # The prepared mask, since the raw ancillary is a water distance map
-    assert cfg_b.mask_file == "prepared_mask.tif"
+    # Masks are built on the freqB grid, not the raw water distance map or freqA's
+    assert main_diff_run.masks == (cfg_b, "frequencyB", True)
+    assert cfg_b.mask_file == "freqB_prepared_mask.tif"
     assert cfg_b.output_options.bounds == (1, 2, 3, 4)
     assert cfg_b.output_options.epsg == 32611
 
