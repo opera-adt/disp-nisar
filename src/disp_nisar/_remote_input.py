@@ -34,6 +34,8 @@ from ._streaming import S3Path
 
 logger = logging.getLogger(__name__)
 
+NISAR_GUNW_GRIDS_GROUP = "/science/LSAR/GUNW/grids"
+
 
 # Groups copied wholesale (small — orbit, identification, processing metadata).
 _ALWAYS_KEEP_GROUPS = (
@@ -388,6 +390,33 @@ def trim_staged_slc_arrays(
     return total
 
 
+def _has_frequencies(path: Path, frequencies: Sequence[str]) -> bool:
+    """Whether the staged file `path` holds a grid for every one of `frequencies`.
+
+    A file staged by an earlier run with fewer frequencies (e.g. frequencyA only)
+    cannot be reused, since the workflow now needs frequencyB in every run.
+    """
+    # GUNWs keep their grids under a different product group than GSLCs
+    grids_group = (
+        NISAR_GUNW_GRIDS_GROUP if "GUNW" in path.name else NISAR_GSLC_GRIDS_GROUP
+    )
+    try:
+        with h5py.File(path, "r") as hf:
+            return all(f"{grids_group}/{fr}" in hf for fr in frequencies)
+    except OSError:
+        return False
+
+
+def _is_staged(path: Path, frequencies: Sequence[str]) -> bool:
+    """Whether `path` is a usable earlier staging of the requested frequencies."""
+    if not (path.exists() and path.stat().st_size > 0):
+        return False
+    if _has_frequencies(path, frequencies):
+        return True
+    logger.info(f"{path.name} lacks one of {list(frequencies)}; staging it again")
+    return False
+
+
 def _download_and_trim(
     url: str,
     scratch_dir: Path,
@@ -402,7 +431,7 @@ def _download_and_trim(
     norm = _normalize_url(url)
     fname = Path(norm).name
     final = scratch_dir / fname
-    if final.exists() and final.stat().st_size > 0:
+    if _is_staged(final, frequencies):
         logger.info(f"Reusing cached {final.name}")
         return final
 
@@ -486,7 +515,7 @@ def _download_file(
     logger.info(f"Downloading {s3_path} to {output_dir}")
 
     final = output_dir / s3_path.path.name
-    if final.exists() and final.stat().st_size > 0:
+    if _is_staged(final, frequencies):
         logger.info(f"Reusing cached {final.name}")
         return final
 
@@ -593,7 +622,8 @@ def download_and_subset_from_private_bucket(
 
         # 1) download
         try:
-            if not dst.exists():
+            if not _is_staged(dst, frequencies):
+                dst.unlink(missing_ok=True)
                 client.download_file(bucket, key, str(local), Config=transfer_config)
         except Exception as e:  # noqa: BLE001
             local.unlink(missing_ok=True)  # drop any partial file
@@ -663,8 +693,8 @@ def stage_remote_inputs(
         Directory to write trimmed local outputs into.
     frequencies : list of str
         NISAR frequencies to keep (``"frequencyA"`` and/or ``"frequencyB"``).
-        Both are staged in a single download pass when split-spectrum
-        ionosphere will run (no GUNW files provided).
+        The workflow stages both in a single download pass. Files staged earlier
+        without one of them are staged again.
     polarization : str
         Polarization to keep (``"HH"``, ``"HV"``, ``"VV"``, ``"VH"``).
     n_workers : int
@@ -776,14 +806,14 @@ def run_dolphin(
         if not isinstance(polarization, str):
             polarization = polarization.value
 
-        # When no GUNW files are provided, main.run() runs a second displacement
-        # workflow on frequencyB for split-spectrum ionosphere (see main.py).
-        # Stage both frequencies in this single download pass so the freqB run
-        # has its grid without re-downloading every granule.
+        # main.run() phase links frequencyB in every run (its compressed SLCs are
+        # stored in the products), and unwraps it for the split-spectrum and
+        # main_diff ionosphere workflows (see main.py). Stage both frequencies in
+        # this single download pass so the freqB run has its grid without
+        # re-downloading every granule.
         frequencies = [frequency]
-        if not pge_runconfig.dynamic_ancillary_file_group.gunw_files:
-            if "frequencyB" not in frequencies:
-                frequencies.append("frequencyB")
+        if "frequencyB" not in frequencies:
+            frequencies.append("frequencyB")
 
         local_files = stage_remote_inputs(
             gslc_files,
