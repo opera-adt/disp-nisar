@@ -545,6 +545,7 @@ def create_output_product(
 
     reference_orbit_type = _get_orbit_type(reference_cslc_files[0])
     secondary_orbit_type = _get_orbit_type(secondary_cslc_files[0])
+    gslc_source_info = _read_gslc_source_info(reference_start_file)
     _create_identification_group(
         output_name=output_name,
         pge_runconfig=pge_runconfig,
@@ -561,12 +562,14 @@ def create_output_product(
         average_temporal_coherence=average_temporal_coherence,
         near_far_incidence_angles=near_far_incidence_angles,
         processing_start_datetime=processing_start_datetime,
+        source_info=gslc_source_info,
     )
 
     _create_metadata_group(
         output_name=output_name,
         pge_runconfig=pge_runconfig,
         dolphin_config=dolphin_config,
+        source_info=gslc_source_info,
     )
     copy_cslc_metadata_to_displacement(
         reference_cslc_file=reference_start_file,
@@ -718,14 +721,61 @@ def _create_identification_group(
     average_temporal_coherence: float,
     processing_start_datetime: datetime.datetime,
     near_far_incidence_angles: tuple[float, float] = (30.0, 45.0),
+    source_info: Optional[Mapping[str, Any]] = None,
 ) -> None:
-    """Create the identification group in the output file."""
+    """Create the identification group in the output file.
+
+    `source_info` holds the fields read from the reference GSLC
+    (see `_read_gslc_source_info`); the matching datasets are skipped if missing.
+    """
     logger.info("Creating /identification group in %s", output_name)
     # The displacement is made from the configured input polarization
     polarization = pge_runconfig.input_file_group.polarization
     polarization = getattr(polarization, "value", polarization)
     with h5netcdf.File(output_name, "a") as f:
         identification_group = f.create_group(IDENTIFICATION_GROUP_NAME)
+        info = source_info or {}
+        for name, key, description in (
+            ("instrument_name", "instrument_name", "Instrument name"),
+            (
+                "look_direction",
+                "look_direction",
+                "Look direction can be left or right",
+            ),
+            (
+                "orbit_pass_direction",
+                "orbit_pass_direction",
+                "Orbit direction can be ascending or descending",
+            ),
+        ):
+            if key in info:
+                _create_dataset(
+                    group=identification_group,
+                    name=name,
+                    dimensions=(),
+                    data=str(info[key]),
+                    fillvalue=None,
+                    description=description,
+                )
+        for name, key, description in (
+            (
+                "relative_orbit_number",
+                "relative_orbit_number",
+                "Relative orbit number (the NISAR track number)",
+            ),
+            ("track_number", "track_number", "Track number"),
+        ):
+            if key in info:
+                _create_dataset(
+                    group=identification_group,
+                    name=name,
+                    dimensions=(),
+                    data=np.int64(info[key]),
+                    fillvalue=None,
+                    description=description,
+                    attrs={"units": "unitless"},
+                    dtype=np.int64,
+                )
         _create_dataset(
             group=identification_group,
             name="processing_facility",
@@ -1238,8 +1288,13 @@ def _create_metadata_group(
     output_name: Filename,
     pge_runconfig: RunConfig,
     dolphin_config: DisplacementWorkflow,
+    source_info: Optional[Mapping[str, Any]] = None,
 ) -> None:
-    """Create the metadata group in the output file."""
+    """Create the metadata group in the output file.
+
+    `source_info` holds the fields read from the reference GSLC
+    (see `_read_gslc_source_info`); the matching datasets are skipped if missing.
+    """
     logger.info("Creating /metadata group in %s", output_name)
     with h5netcdf.File(output_name, "a") as f:
         metadata_group = f.create_group(METADATA_GROUP_NAME)
@@ -1253,6 +1308,51 @@ def _create_metadata_group(
                 "Document identifier for Algorithm Theoretical Basis Document (ATBD)"
             ),
         )
+        # TODO: replace the placeholders once the DOIs are registered
+        _create_dataset(
+            group=metadata_group,
+            name="algorithm_theoretical_basis_document_doi",
+            dimensions=(),
+            data="TBD",
+            fillvalue=None,
+            description="DOI for Algorithm Theoretical Basis Document (ATBD)",
+        )
+        _create_dataset(
+            group=metadata_group,
+            name="product_landing_page_doi",
+            dimensions=(),
+            data="TBD",
+            fillvalue=None,
+            description="DOI for landing page containing DISP-NI product information",
+        )
+        info = source_info or {}
+        for name, key, description in (
+            (
+                "platform_id",
+                "platform_id",
+                "Sensor platform identification string (e.g., NISAR)",
+            ),
+            (
+                "source_data_software_ISCE3_version",
+                "isce3_version",
+                "ISCE3 version used to process the input GSLCs",
+            ),
+            (
+                "source_data_software_nisar_reader_version",
+                "nisar_reader_version",
+                "Version of the NISAR software that produced the input RSLC data"
+                " (sourceData processing software version of the GSLC)",
+            ),
+        ):
+            if key in info:
+                _create_dataset(
+                    group=metadata_group,
+                    name=name,
+                    dimensions=(),
+                    data=str(info[key]),
+                    fillvalue=None,
+                    description=description,
+                )
         _create_dataset(
             group=metadata_group,
             name="product_specification_document_id",
@@ -1616,6 +1716,47 @@ def _create_metadata_group(
         )
 
 
+def _read_gslc_source_info(gslc_filename: Filename) -> dict[str, Any]:
+    """Read the identification/software fields copied from a NISAR GSLC to the product.
+
+    Fields missing from the file (e.g. old test fixtures) are left out.
+    """
+    base = "/science/LSAR"
+    proc = f"{base}/GSLC/metadata/processingInformation/algorithms/softwareVersion"
+    src_proc = (
+        f"{base}/GSLC/metadata/sourceData/processingInformation/algorithms/"
+        "softwareVersion"
+    )
+    paths = {
+        "instrument_name": f"{base}/identification/instrumentName",
+        "look_direction": f"{base}/identification/lookDirection",
+        "orbit_pass_direction": f"{base}/identification/orbitPassDirection",
+        "track_number": f"{base}/identification/trackNumber",
+        "platform_id": f"{base}/identification/platformName",
+        "isce3_version": proc,
+        "nisar_reader_version": src_proc,
+    }
+    out: dict[str, Any] = {}
+    with open_h5_file(gslc_filename) as hf:
+        for key, path in paths.items():
+            if path not in hf:
+                logger.warning(f"{path} not found in {gslc_filename}")
+                continue
+            val = hf[path][()]
+            if isinstance(val, bytes):
+                val = val.decode("utf-8")
+            elif hasattr(val, "item"):
+                val = val.item()
+            out[key] = val
+    # The NISAR track number is the relative orbit number
+    if "track_number" in out:
+        out["relative_orbit_number"] = out["track_number"]
+    for key in ("look_direction", "orbit_pass_direction"):
+        if key in out:
+            out[key] = str(out[key]).lower()
+    return out
+
+
 def _get_orbit_direction(cslc_filename: Filename) -> Literal["ascending", "descending"]:
     with open_h5_file(cslc_filename) as hf:
         # NISAR path; fall back to the legacy OPERA-CSLC path for old fixtures.
@@ -1848,6 +1989,20 @@ class CompressedSLCInfo(NamedTuple):
     mask_file: Optional[Path] = None
     # GeoTIFF with the combined QFSP (`inputDataExceptionMask`) mask (1 = valid)
     qfsp_mask_file: Optional[Path] = None
+    # Other frequencies (e.g. frequencyB) to store in the same file
+    extra_frequencies: tuple["CompressedSLCFrequency", ...] = ()
+    # Names of the real (non-compressed) GSLCs that were compressed into this file
+    source_gslc_files: tuple[str, ...] = ()
+
+
+class CompressedSLCFrequency(NamedTuple):
+    """One more frequency group to write in a compressed SLC HDF5."""
+
+    comp_slc_file: Path
+    # Full HDF5 path of the SLC dataset, e.g. /science/LSAR/GSLC/grids/frequencyB/HH
+    subdataset: str
+    mask_file: Optional[Path] = None
+    qfsp_mask_file: Optional[Path] = None
 
 
 def process_compressed_slc(info: CompressedSLCInfo) -> Path:
@@ -1857,23 +2012,72 @@ def process_compressed_slc(info: CompressedSLCInfo) -> Path:
     bounds, center frequency, dolphin's subdataset readers) works on it unchanged:
     ``<grids/frequencyX>/{<pol>, amplitude_dispersion, xCoordinates, yCoordinates,
     xCoordinateSpacing, yCoordinateSpacing, projection, centerFrequency}``.
+    One such group is written per frequency: the main one, then each of
+    `info.extra_frequencies` (e.g. frequencyB).
     """
-    (
-        comp_slc_file,
-        output_dir,
-        opera_cslc_file,
-        subdataset,
-        mask_file,
-        qfsp_mask_file,
-    ) = info
-    date_str = format_dates(*get_dates(comp_slc_file.stem))
-
-    name = COMPRESSED_SLC_TEMPLATE.format(date_str=date_str)
-    outname = Path(output_dir) / name
+    date_str = format_dates(*get_dates(info.comp_slc_file.stem))
+    outname = Path(info.output_dir) / COMPRESSED_SLC_TEMPLATE.format(date_str=date_str)
 
     if outname.exists():
         logger.info(f"Skipping existing {outname}")
 
+    logger.info(f"Writing {outname}")
+    with h5py.File(outname, "w") as hf:
+        # add type to root for GDAL recognition of complex datasets in NetCDF
+        ctype = h5py.h5t.py_create(np.complex64)
+        ctype.commit(hf["/"].id, np.bytes_("complex64"))
+
+    _write_compressed_group(
+        outname,
+        info.comp_slc_file,
+        info.opera_cslc_file,
+        info.subdataset,
+        info.mask_file,
+        info.qfsp_mask_file,
+    )
+    for extra in info.extra_frequencies:
+        _write_compressed_group(
+            outname,
+            extra.comp_slc_file,
+            info.opera_cslc_file,
+            extra.subdataset,
+            extra.mask_file,
+            extra.qfsp_mask_file,
+        )
+    _write_source_gslc_file_list(outname, info.source_gslc_files)
+    return outname
+
+
+def _write_source_gslc_file_list(outname: Path, source_gslc_files: Sequence[str]) -> None:
+    """Store the real GSLCs used to make a compressed SLC in its identification group."""
+    with h5py.File(outname, "a") as hf:
+        group = hf.require_group(f"/science/LSAR/{IDENTIFICATION_GROUP_NAME}")
+        name = "source_gslc_file_list"
+        if name in group:
+            del group[name]
+        dset = group.create_dataset(
+            name,
+            data=np.array([str(f) for f in source_gslc_files], dtype=object),
+            dtype=h5py.string_dtype(),
+        )
+        dset.attrs["description"] = (
+            "Names of the real (non-compressed) GSLC files, in date order, that were"
+            " used to make this compressed SLC"
+        )
+
+
+def _write_compressed_group(
+    outname: Path,
+    comp_slc_file: Path,
+    opera_cslc_file: Path,
+    subdataset: str,
+    mask_file: Optional[Path],
+    qfsp_mask_file: Optional[Path],
+) -> None:
+    """Write one frequency group (SLC, dispersion, masks, metadata) into `outname`.
+
+    Same names, dimensions and dtypes as the NISAR GSLC `grids/<frequency>` group.
+    """
     crs = io.get_raster_crs(comp_slc_file)
     gt = io.get_raster_gt(comp_slc_file)
 
@@ -1894,12 +2098,6 @@ def process_compressed_slc(info: CompressedSLCInfo) -> Path:
     if epsg is None:
         msg = f"Could not determine an EPSG code from the CRS of {comp_slc_file}"
         raise ValueError(msg)
-
-    logger.info(f"Writing {outname}")
-    with h5py.File(outname, "w") as hf:
-        # add type to root for GDAL recognition of complex datasets in NetCDF
-        ctype = h5py.h5t.py_create(np.complex64)
-        ctype.commit(hf["/"].id, np.bytes_("complex64"))
 
     # Same names as the NISAR GSLC grid group
     x_name, y_name = "xCoordinates", "yCoordinates"
@@ -2045,8 +2243,6 @@ def process_compressed_slc(info: CompressedSLCInfo) -> Path:
             hf[f"{group_name}/{GSLC_EXCEPTION_MASK_DSET}"][:] = qfsp_arr
 
     copy_cslc_metadata_to_compressed(opera_cslc_file, outname, frequency=frequency)
-
-    return outname
 
 
 def _can_write_chunks_directly(dset: h5py.Dataset) -> bool:
@@ -2314,6 +2510,7 @@ def create_compressed_products(
     max_workers: int = 3,
     subdataset: str = NISAR_DATASET_NAME,
     use_qfsp_mask: bool = True,
+    extra_comp_slc_dicts: Optional[Mapping[str, Mapping[str, Sequence[Path]]]] = None,
 ) -> list[Path]:
     """Create all compressed SLC output products.
 
@@ -2336,6 +2533,12 @@ def create_compressed_products(
     use_qfsp_mask : bool
         Whether to store the combined QFSP mask (`inputDataExceptionMask`) in the
         compressed SLCs. Default is True.
+    extra_comp_slc_dicts : dict[str, dict[str, list[Path]]], optional
+        Compressed SLCs of other frequencies, keyed by frequency name (e.g.
+        ``{"frequencyB": comp_slc_dict_freqB}``). They are written in the same
+        files as `comp_slc_dict`, as a `grids/<frequency>` group of their own,
+        and are matched to those by file name (the dates of the compressed SLC).
+        The polarization is the one of `subdataset`.
 
     Returns
     -------
@@ -2343,24 +2546,25 @@ def create_compressed_products(
         Paths to output compressed SLC files
 
     """
-    # One mask for all the compressed SLCs of this run: valid where every input is
-    # valid (the masks change from one acquisition to the next).
-    with tempfile.TemporaryDirectory(dir=output_dir, prefix=".mask_") as mask_dir:
+    *subdataset_parts, main_frequency, polarization = subdataset.split("/")
+
+    def _make_masks(
+        frequency: str, mask_dir: Path
+    ) -> tuple[Optional[Path], Optional[Path]]:
+        """Combined validity + QFSP masks of all the inputs, for one frequency."""
         mask_file: Optional[Path] = None
         # Real GSLCs first: the first one sets the grid of the combined mask
         mask_inputs = sorted(
             cslc_file_list, key=lambda f: "compressed" in str(f).lower()
         )
         try:
-            combined_mask = combine_gslc_masks(
-                mask_inputs, frequency=subdataset.split("/")[-2]
-            )
-            mask_file = Path(mask_dir) / "combined_gslc_mask.tif"
+            combined_mask = combine_gslc_masks(mask_inputs, frequency=frequency)
+            mask_file = mask_dir / f"combined_gslc_mask_{frequency}.tif"
             combined_mask.rio.to_raster(mask_file, compress="LZW")
         except Exception as e:
             logger.warning(
-                f"Could not make the combined GSLC mask: {e}; compressed SLCs will"
-                " not store a mask"
+                f"Could not make the combined {frequency} GSLC mask: {e}; compressed"
+                " SLCs will not store a mask for it"
             )
             mask_file = None
 
@@ -2369,18 +2573,32 @@ def create_compressed_products(
         if use_qfsp_mask:
             try:
                 qfsp_mask = combine_gslc_masks(
-                    mask_inputs,
-                    frequency=subdataset.split("/")[-2],
-                    reader=read_gslc_exception_mask,
+                    mask_inputs, frequency=frequency, reader=read_gslc_exception_mask
                 )
-                qfsp_mask_file = Path(mask_dir) / "combined_qfsp_mask.tif"
+                qfsp_mask_file = mask_dir / f"combined_qfsp_mask_{frequency}.tif"
                 qfsp_mask.rio.to_raster(qfsp_mask_file, compress="LZW")
             except Exception as e:
                 logger.warning(
-                    f"Could not make the combined QFSP mask: {e}; compressed SLCs"
-                    " will not store a QFSP mask"
+                    f"Could not make the combined {frequency} QFSP mask: {e};"
+                    " compressed SLCs will not store a QFSP mask for it"
                 )
                 qfsp_mask_file = None
+        return mask_file, qfsp_mask_file
+
+    # One mask per frequency for all the compressed SLCs of this run: valid where
+    # every input is valid (the masks change from one acquisition to the next).
+    with tempfile.TemporaryDirectory(dir=output_dir, prefix=".mask_") as mask_dir_name:
+        mask_dir = Path(mask_dir_name)
+        mask_file, qfsp_mask_file = _make_masks(main_frequency, mask_dir)
+        extra_masks = {
+            frequency: _make_masks(frequency, mask_dir)
+            for frequency in (extra_comp_slc_dicts or {})
+        }
+        # Extra frequencies' compressed SLCs, by file name
+        extra_files = {
+            frequency: {Path(f).name: Path(f) for fs in d.values() for f in fs}
+            for frequency, d in (extra_comp_slc_dicts or {}).items()
+        }
 
         compressed_slc_infos = []
         for _, comp_slc_files in comp_slc_dict.items():
@@ -2394,6 +2612,35 @@ def create_compressed_products(
                 logger.info(valid_date_files)
 
                 cur_opera_cslc = valid_date_files[-1]
+                # Real GSLCs of this compressed SLC: the ones between its start and
+                # end dates (`compressed_<reference>_<start>_<end>`)
+                _, start_date, end_date = get_dates(comp_slc_file)[:3]
+                source_gslcs = sorted(
+                    (
+                        f
+                        for f in cslc_file_list
+                        if "compressed" not in Path(f).name.lower()
+                        and start_date.date() <= get_dates(f)[0].date() <= end_date.date()
+                    ),
+                    key=lambda f: get_dates(f)[0],
+                )
+                extras = []
+                for frequency, files in extra_files.items():
+                    other = files.get(Path(comp_slc_file).name)
+                    if other is None:
+                        logger.warning(
+                            f"No {frequency} compressed SLC for {comp_slc_file.name}"
+                        )
+                        continue
+                    extra_mask, extra_qfsp = extra_masks[frequency]
+                    extras.append(
+                        CompressedSLCFrequency(
+                            other,
+                            "/".join([*subdataset_parts, frequency, polarization]),
+                            extra_mask,
+                            extra_qfsp,
+                        )
+                    )
                 c = CompressedSLCInfo(
                     comp_slc_file,
                     output_dir,
@@ -2401,6 +2648,8 @@ def create_compressed_products(
                     subdataset,
                     mask_file,
                     qfsp_mask_file,
+                    tuple(extras),
+                    tuple(Path(f).name for f in source_gslcs),
                 )
                 compressed_slc_infos.append(c)
 
