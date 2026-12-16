@@ -55,7 +55,7 @@ def _main_diff_inputs(
 )
 def test_main_diff_is_opt_in(kwargs):
     cfg, pge_runconfig = _main_diff_inputs(**kwargs)
-    assert main._get_main_diff_options(cfg, pge_runconfig) is None
+    assert main._get_main_diff_options(pge_runconfig) is None
 
 
 def test_default_method_keeps_the_split_spectrum_workflow():
@@ -71,12 +71,12 @@ def test_default_method_keeps_the_split_spectrum_workflow():
 )
 def test_main_diff_accepts_forward_and_compressed_inputs(kwargs):
     cfg, pge_runconfig = _main_diff_inputs(**kwargs)
-    assert main._get_main_diff_options(cfg, pge_runconfig).method == "main_diff"
+    assert main._get_main_diff_options(pge_runconfig).method == "main_diff"
 
 
 def test_main_diff_selected():
     cfg, pge_runconfig = _main_diff_inputs()
-    assert main._get_main_diff_options(cfg, pge_runconfig).method == "main_diff"
+    assert main._get_main_diff_options(pge_runconfig).method == "main_diff"
 
 
 @pytest.mark.parametrize(
@@ -89,7 +89,7 @@ def test_main_diff_selected():
 def test_main_diff_rejects_unsupported_runs(kwargs, message):
     cfg, pge_runconfig = _main_diff_inputs(**kwargs)
     with pytest.raises(ValueError, match=message):
-        main._get_main_diff_options(cfg, pge_runconfig)
+        main._get_main_diff_options(pge_runconfig)
 
 
 def test_nodata_mask_keeps_valid_zeros(tmp_path):
@@ -192,7 +192,6 @@ def _run_workflow(seen, gslcs=("g_20260101.h5", "g_20260113.h5"), products=None)
         mask_file="prepared_mask.tif",
         work_directory=Path("scratch"),
     )
-    pge_runconfig = SimpleNamespace()
     full_outputs = SimpleNamespace(
         stitched_ifg_paths=["a.int.tif"],
         stitched_cor_paths=["a.cor.tif"],
@@ -201,12 +200,10 @@ def _run_workflow(seen, gslcs=("g_20260101.h5", "g_20260113.h5"), products=None)
     return main._run_main_diff_workflow(
         cfg,
         seen.cfg_b,
-        pge_runconfig,
         full_outputs,
         seen.outputs_b,
         [Path("out/20260101_20260113.tif")] if products is None else products,
         IonosphereOptions(method="main_diff"),
-        False,
     )
 
 

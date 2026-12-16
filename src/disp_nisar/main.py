@@ -71,7 +71,7 @@ def run(
     # Save the start for a metadata field
     processing_start_datetime = datetime.now(timezone.utc)
 
-    main_diff_options = _get_main_diff_options(cfg, pge_runconfig)
+    main_diff_options = _get_main_diff_options(pge_runconfig)
 
     # Add a check to fail if passed duplicate dates area passed
     _assert_no_duplicate_dates(cfg.cslc_file_list)
@@ -215,7 +215,7 @@ def run(
     # follows: both frequencies' compressed SLCs are stored in the products.
     # Unwrapping/inversion of freqB stay where each workflow runs them.
     ionosphere_workflow = _ionosphere_workflow(pge_runconfig, main_diff_options)
-    cfg_freqB = _setup_freqB_workflow(
+    cfg_freqB = _setup_freq_b_workflow(
         cfg, pge_runconfig, ionosphere_workflow, use_qfsp_mask, layover_shadow_mask_file
     )
     # Only phase linking + stitching: dolphin returns before unwrapping.
@@ -282,12 +282,10 @@ def run(
         out_paths.ionospheric_corrections = _run_main_diff_workflow(
             cfg,
             cfg_freqB,
-            pge_runconfig,
             full_out_paths,
             out_paths_freqB_pl,
             out_paths.timeseries_paths,
             main_diff_options,
-            debug,
         )
     elif not pge_runconfig.dynamic_ancillary_file_group.gunw_files:
         from disp_nisar.ionosphere import (
@@ -400,7 +398,7 @@ _FREQB_SCRATCH_SUFFIX = {
 }
 
 
-def _setup_freqB_workflow(
+def _setup_freq_b_workflow(
     cfg: DisplacementWorkflow,
     pge_runconfig: RunConfig,
     ionosphere_workflow: str,
@@ -584,9 +582,7 @@ def _prepare_masks(
         logger.info("Using %s for unwrapping", masks_to_combine[0].name)
 
 
-def _get_main_diff_options(
-    cfg: DisplacementWorkflow, pge_runconfig: RunConfig
-) -> IonosphereOptions | None:
+def _get_main_diff_options(pge_runconfig: RunConfig) -> IonosphereOptions | None:
     """Return the options when this run uses main_diff, otherwise None.
 
     Runs with GUNW inputs read the phase screen from those products, and
@@ -616,12 +612,10 @@ def _get_main_diff_options(
 def _run_main_diff_workflow(
     cfg: DisplacementWorkflow,
     cfg_b: DisplacementWorkflow,
-    pge_runconfig: RunConfig,
     full_outputs: OutputPaths,
     out_b: OutputPaths,
     product_paths: list[Path],
     options: IonosphereOptions,
-    debug: bool,
 ) -> list[Path]:
     """Estimate A/(A-B) corrections from the stitched IFGs of both frequencies.
 

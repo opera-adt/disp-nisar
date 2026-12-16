@@ -296,7 +296,10 @@ def test_compressed_slc_frequency_b_keeps_its_own_grid(tmp_path):
 
 
 def _write_two_frequency_gslc(path, grids):
-    """Small GSLC with a mask and QFSP mask per frequency. `grids`: name -> (ny, nx, dx)."""
+    """Small GSLC with a mask and QFSP mask per frequency.
+
+    `grids`: name -> (ny, nx, dx).
+    """
     with h5py.File(path, "w") as hf:
         for name, (ny, nx, dx) in grids.items():
             g = hf.create_group(f"/science/LSAR/GSLC/grids/{name}")
@@ -523,18 +526,15 @@ def test_identification_polarization_follows_config(tmp_path, polarization):
 def _write_gslc_identification(path, **overrides):
     """Write the GSLC entries that `_read_gslc_source_info` reads."""
     base = "science/LSAR"
+    algorithms = "processingInformation/algorithms/softwareVersion"
     values = {
         f"{base}/identification/instrumentName": b"LSAR",
         f"{base}/identification/lookDirection": b"Left",
         f"{base}/identification/orbitPassDirection": b"Ascending",
         f"{base}/identification/trackNumber": np.uint32(34),
         f"{base}/identification/platformName": b"NISAR",
-        f"{base}/GSLC/metadata/processingInformation/algorithms/softwareVersion": (
-            b"0.25.21"
-        ),
-        f"{base}/GSLC/metadata/sourceData/processingInformation/algorithms/softwareVersion": (
-            b"0.25.20"
-        ),
+        f"{base}/GSLC/metadata/{algorithms}": b"0.25.21",
+        f"{base}/GSLC/metadata/sourceData/{algorithms}": b"0.25.20",
     }
     values.update(overrides)
     with h5py.File(path, "w") as hf:
@@ -666,7 +666,7 @@ def test_identification_without_source_info_has_no_source_gslc_fields(
 @pytest.fixture
 def metadata_runconfig(tmp_path):
     """Minimal objects `_create_metadata_group` needs, with a real algorithm file."""
-    from disp_nisar.pge_runconfig import AlgorithmParameters, RunConfig
+    from disp_nisar.pge_runconfig import AlgorithmParameters
 
     algo_file = tmp_path / "algorithm_parameters.yaml"
     algorithm_parameters = AlgorithmParameters()
@@ -686,7 +686,6 @@ def metadata_runconfig(tmp_path):
         output_options=algorithm_parameters.output_options,
         to_yaml=lambda ss: ss.write("dolphin: config\n"),
     )
-    assert RunConfig  # imported for the type of `runconfig` only
     return runconfig, dolphin_config
 
 

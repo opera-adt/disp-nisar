@@ -2053,7 +2053,7 @@ def process_compressed_slc(info: CompressedSLCInfo) -> Path:
 def _write_source_gslc_file_list(
     outname: Path, source_gslc_files: Sequence[str]
 ) -> None:
-    """Store the real GSLCs used to make a compressed SLC in its identification group."""
+    """Store the real GSLCs of a compressed SLC in its identification group."""
     with h5py.File(outname, "a") as hf:
         group = hf.require_group(f"/science/LSAR/{IDENTIFICATION_GROUP_NAME}")
         name = "source_gslc_file_list"
@@ -2555,7 +2555,7 @@ def create_compressed_products(
     def _make_masks(
         frequency: str, mask_dir: Path
     ) -> tuple[Optional[Path], Optional[Path]]:
-        """Combined validity + QFSP masks of all the inputs, for one frequency."""
+        """Make the combined validity + QFSP masks of all inputs, for one frequency."""
         mask_file: Optional[Path] = None
         # Real GSLCs first: the first one sets the grid of the combined mask
         mask_inputs = sorted(
