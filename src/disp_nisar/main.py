@@ -1238,8 +1238,9 @@ def _assert_compressed_slcs_have_frequency_b(input_file_list: Sequence[Path]) ->
     if missing:
         raise InputValidationError(
             "Compressed SLC(s) without a frequencyB group (made before frequencyB"
-            " was stored): " + ", ".join(missing) + ". Reprocess them to get both"
-            " frequencies.",
+            " was stored): "
+            + ", ".join(missing)
+            + ". Reprocess them to get both frequencies.",
             error_code=2002,
         )
 

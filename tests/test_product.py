@@ -218,7 +218,9 @@ def test_compressed_slc_stores_both_frequencies(tmp_path):
             assert a[name].dtype == b[name].dtype
             assert a[name].shape == b[name].shape
             assert a[name].chunks == b[name].chunks
-            assert dict(a[name].attrs.items()).keys() == dict(b[name].attrs.items()).keys()
+            assert (
+                dict(a[name].attrs.items()).keys() == dict(b[name].attrs.items()).keys()
+            )
         # Each group has its own center frequency (and so wavelength), from the GSLC
         assert b["centerFrequency"][()] != a["centerFrequency"][()]
     assert _frequency_to_wavelength("frequencyB", out) == _frequency_to_wavelength(
@@ -254,9 +256,7 @@ def test_compressed_slc_frequency_b_keeps_its_own_grid(tmp_path):
 
     gdal.UseExceptions()
     # frequencyB: same frame, 4x coarser in x (like a 5 m vs 20 m grid)
-    xsize, ysize = (
-        __import__("dolphin").io.get_raster_xysize(TEST_OUTPUT_CGSLC_FILE)
-    )
+    xsize, ysize = __import__("dolphin").io.get_raster_xysize(TEST_OUTPUT_CGSLC_FILE)
     coarse = tmp_path / TEST_OUTPUT_CGSLC_FILE.name
     gdal.Warp(
         str(coarse),
@@ -319,11 +319,9 @@ def _write_compressed_raster(path, ny, nx, dx, value):
     from osgeo import gdal
 
     gdal.UseExceptions()
-    ds = gdal.GetDriverByName("GTiff").Create(
-        str(path), nx, ny, 2, gdal.GDT_CFloat32
-    )
+    ds = gdal.GetDriverByName("GTiff").Create(str(path), nx, ny, 2, gdal.GDT_CFloat32)
     ds.SetGeoTransform((500000.0, dx, 0.0, 4000000.0, 0.0, -5.0))
-    ds.SetProjection('EPSG:32611')
+    ds.SetProjection("EPSG:32611")
     # Band 1: compressed SLC; band 2: amplitude dispersion
     ds.GetRasterBand(1).WriteArray(np.full((ny, nx), 1 + 1j, dtype=np.complex64))
     ds.GetRasterBand(2).WriteArray(np.full((ny, nx), value, dtype=np.complex64))
@@ -379,7 +377,9 @@ def test_compressed_slc_frequency_b_stores_amplitude_and_masks(tmp_path):
                 assert grid[dset].shape == (ny, nx), (name, dset)
             # Dispersion values come from this frequency's own raster
             expected = 0.25 if name == "frequencyA" else 0.5
-            np.testing.assert_allclose(grid["amplitude_dispersion"][:], expected, rtol=1e-2)
+            np.testing.assert_allclose(
+                grid["amplitude_dispersion"][:], expected, rtol=1e-2
+            )
             # Masks follow the GSLC encoding, on this frequency's grid
             assert grid["mask"].dtype == np.uint8
             assert grid["mask"][:, : nx // 4].max() == 0
@@ -532,8 +532,9 @@ def _write_gslc_identification(path, **overrides):
         f"{base}/GSLC/metadata/processingInformation/algorithms/softwareVersion": (
             b"0.25.21"
         ),
-        f"{base}/GSLC/metadata/sourceData/processingInformation/algorithms/"
-        "softwareVersion": b"0.25.20",
+        f"{base}/GSLC/metadata/sourceData/processingInformation/algorithms/softwareVersion": (
+            b"0.25.20"
+        ),
     }
     values.update(overrides)
     with h5py.File(path, "w") as hf:
@@ -741,8 +742,9 @@ def test_metadata_doi_placeholders_are_always_written(tmp_path, metadata_runconf
         ):
             assert name not in grp
         # The ATBD document id is unchanged
-        assert grp["algorithm_theoretical_basis_document_id"][()].decode() == (
-            "JPL D-108765"
+        assert (
+            grp["algorithm_theoretical_basis_document_id"][()].decode()
+            == "JPL D-108765"
         )
 
 

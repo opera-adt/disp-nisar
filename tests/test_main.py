@@ -163,6 +163,7 @@ def main_diff_run(monkeypatch):
         return outputs_b
 
     seen.outputs_b = outputs_b
+
     def estimation(**kwargs):
         seen.estimation = kwargs
         return ["correction.tif"]
@@ -254,11 +255,14 @@ def test_ionosphere_workflow_and_freqb_scratch_suffix(
     )
     name = main._ionosphere_workflow(pge_runconfig, main_diff_options)
     assert name == expected
-    assert main._FREQB_SCRATCH_SUFFIX[name] == {
-        "main_diff": "_freqB_main_diff",
-        "main_side": "_freqB",
-        "gunw": "_freqB_gunw",
-    }[expected]
+    assert (
+        main._FREQB_SCRATCH_SUFFIX[name]
+        == {
+            "main_diff": "_freqB_main_diff",
+            "main_side": "_freqB",
+            "gunw": "_freqB_gunw",
+        }[expected]
+    )
 
 
 def test_main_diff_workflow_rejects_other_unwrappers(main_diff_run):

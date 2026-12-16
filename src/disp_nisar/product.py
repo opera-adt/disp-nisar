@@ -1340,8 +1340,10 @@ def _create_metadata_group(
             (
                 "source_data_software_nisar_reader_version",
                 "nisar_reader_version",
-                "Version of the NISAR software that produced the input RSLC data"
-                " (sourceData processing software version of the GSLC)",
+                (
+                    "Version of the NISAR software that produced the input RSLC data"
+                    " (sourceData processing software version of the GSLC)"
+                ),
             ),
         ):
             if key in info:
@@ -2048,7 +2050,9 @@ def process_compressed_slc(info: CompressedSLCInfo) -> Path:
     return outname
 
 
-def _write_source_gslc_file_list(outname: Path, source_gslc_files: Sequence[str]) -> None:
+def _write_source_gslc_file_list(
+    outname: Path, source_gslc_files: Sequence[str]
+) -> None:
     """Store the real GSLCs used to make a compressed SLC in its identification group."""
     with h5py.File(outname, "a") as hf:
         group = hf.require_group(f"/science/LSAR/{IDENTIFICATION_GROUP_NAME}")
@@ -2620,7 +2624,9 @@ def create_compressed_products(
                         f
                         for f in cslc_file_list
                         if "compressed" not in Path(f).name.lower()
-                        and start_date.date() <= get_dates(f)[0].date() <= end_date.date()
+                        and start_date.date()
+                        <= get_dates(f)[0].date()
+                        <= end_date.date()
                     ),
                     key=lambda f: get_dates(f)[0],
                 )
