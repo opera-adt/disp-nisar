@@ -1987,8 +1987,6 @@ class CompressedSLCInfo(NamedTuple):
     opera_cslc_file: Path
     # Full HDF5 path of the SLC dataset, e.g. /science/LSAR/GSLC/grids/frequencyA/HH
     subdataset: str = NISAR_DATASET_NAME
-    # GeoTIFF with the combined validity mask of all the inputs of this run (1 = valid)
-    mask_file: Optional[Path] = None
     # GeoTIFF with the combined QFSP (`inputDataExceptionMask`) mask (1 = valid)
     qfsp_mask_file: Optional[Path] = None
     # Other frequencies (e.g. frequencyB) to store in the same file
@@ -2003,7 +2001,6 @@ class CompressedSLCFrequency(NamedTuple):
     comp_slc_file: Path
     # Full HDF5 path of the SLC dataset, e.g. /science/LSAR/GSLC/grids/frequencyB/HH
     subdataset: str
-    mask_file: Optional[Path] = None
     qfsp_mask_file: Optional[Path] = None
 
 
@@ -2034,7 +2031,6 @@ def process_compressed_slc(info: CompressedSLCInfo) -> Path:
         info.comp_slc_file,
         info.opera_cslc_file,
         info.subdataset,
-        info.mask_file,
         info.qfsp_mask_file,
     )
     for extra in info.extra_frequencies:
@@ -2043,7 +2039,6 @@ def process_compressed_slc(info: CompressedSLCInfo) -> Path:
             extra.comp_slc_file,
             info.opera_cslc_file,
             extra.subdataset,
-            extra.mask_file,
             extra.qfsp_mask_file,
         )
     _write_source_gslc_file_list(outname, info.source_gslc_files)
@@ -2075,12 +2070,13 @@ def _write_compressed_group(
     comp_slc_file: Path,
     opera_cslc_file: Path,
     subdataset: str,
-    mask_file: Optional[Path],
     qfsp_mask_file: Optional[Path],
 ) -> None:
     """Write one frequency group (SLC, dispersion, masks, metadata) into `outname`.
 
     Same names, dimensions and dtypes as the NISAR GSLC `grids/<frequency>` group.
+    The `mask` is made from the compressed SLC itself: 1 where it has data (finite
+    and nonzero), 0 where it is nodata.
     """
     crs = io.get_raster_crs(comp_slc_file)
     gt = io.get_raster_gt(comp_slc_file)
@@ -2169,23 +2165,23 @@ def _write_compressed_group(
             "grid_mapping": grid_mapping_dset_name,
         })
 
-        if mask_file is not None:
-            # Same dataset name and encoding as a GSLC `mask` (>= 1 valid, 0 invalid)
-            mask_var = data_group.create_variable(
-                GSLC_MASK_DSET,
-                dimensions=[y_name, x_name],
-                dtype=np.uint8,
-                fillvalue=0,
-                **HDF5_OPTS,
-            )
-            mask_var.attrs.update({
-                "long_name": "valid sample mask",
-                "description": (
-                    "Combined validity mask of all the inputs used up to this"
-                    " compressed SLC. 1 where valid in every input, 0 elsewhere."
-                ),
-                "grid_mapping": grid_mapping_dset_name,
-            })
+        # Same dataset name and encoding as a GSLC `mask` (>= 1 valid, 0 invalid)
+        mask_var = data_group.create_variable(
+            GSLC_MASK_DSET,
+            dimensions=[y_name, x_name],
+            dtype=np.uint8,
+            fillvalue=0,
+            **HDF5_OPTS,
+        )
+        mask_var.attrs.update({
+            "long_name": "valid sample mask",
+            "description": (
+                "1 where the compressed SLC has data (finite and nonzero), 0 where"
+                " it is nodata. Made from the compressed SLC itself, at its full"
+                " resolution."
+            ),
+            "grid_mapping": grid_mapping_dset_name,
+        })
 
         if qfsp_mask_file is not None:
             # Same dataset name and encoding as a GSLC `inputDataExceptionMask`
@@ -2208,7 +2204,7 @@ def _write_compressed_group(
 
     # Fill both datasets one strip at a time. Strips are read (and bit-rounded) in
     # a background thread while the previous strip is compressed and written.
-    def _read_strip(row_slice: slice) -> tuple[np.ndarray, np.ndarray]:
+    def _read_strip(row_slice: slice) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         # Band 1: complex SLC; COMPASS used `truncate_mantissa` default, 10 bits
         slc_block = io.load_gdal(comp_slc_file, band=1, rows=row_slice).astype(
             np.complex64
@@ -2216,27 +2212,22 @@ def _write_compressed_group(
         fast_round_mantissa(slc_block, keep_bits=10)
         # dolphin's nodata is 0: the products use NaN
         set_nodata_to_nan(slc_block)
+        # The validity mask is the data footprint of this very compressed SLC
+        valid_block = np.isfinite(slc_block).astype(np.uint8)
         # Band 2: amplitude dispersion
         disp_block = io.load_gdal(comp_slc_file, band=2, rows=row_slice).real.astype(
             np.float32
         )
         fast_round_mantissa(disp_block, keep_bits=10)
-        return slc_block, disp_block
+        return slc_block, disp_block, valid_block
 
     with h5py.File(outname, "a") as hf:
         slc_dset = hf[f"{group_name}/{dset_name}"]
         disp_dset = hf[f"{group_name}/{dispersion_dset_name}"]
-        _fill_strips((slc_dset, disp_dset), read_strip=_read_strip, shape=shape)
-
-    if mask_file is not None:
-        import rioxarray
-
-        with rioxarray.open_rasterio(mask_file) as da:
-            mask_arr = mask_on_grid(
-                da.squeeze(drop=True), y=y_arr, x=x_arr, crs_wkt=crs.to_wkt()
-            )
-        with h5py.File(outname, "a") as hf:
-            hf[f"{group_name}/{GSLC_MASK_DSET}"][:] = mask_arr
+        mask_dset = hf[f"{group_name}/{GSLC_MASK_DSET}"]
+        _fill_strips(
+            (slc_dset, disp_dset, mask_dset), read_strip=_read_strip, shape=shape
+        )
 
     if qfsp_mask_file is not None:
         import rioxarray
@@ -2554,50 +2545,39 @@ def create_compressed_products(
     """
     *subdataset_parts, main_frequency, polarization = subdataset.split("/")
 
-    def _make_masks(
-        frequency: str, mask_dir: Path
-    ) -> tuple[Optional[Path], Optional[Path]]:
-        """Make the combined validity + QFSP masks of all inputs, for one frequency."""
-        mask_file: Optional[Path] = None
+    def _make_qfsp_mask(frequency: str, mask_dir: Path) -> Optional[Path]:
+        """Make the combined QFSP mask of all inputs, for one frequency.
+
+        The validity `mask` is not made here: it comes from the data of each
+        compressed SLC when it is written. The QFSP flags are not in that data.
+        """
+        if not use_qfsp_mask:
+            return None
         # Real GSLCs first: the first one sets the grid of the combined mask
         mask_inputs = sorted(
             cslc_file_list, key=lambda f: "compressed" in str(f).lower()
         )
         try:
-            combined_mask = combine_gslc_masks(mask_inputs, frequency=frequency)
-            mask_file = mask_dir / f"combined_gslc_mask_{frequency}.tif"
-            combined_mask.rio.to_raster(mask_file, compress="LZW")
+            qfsp_mask = combine_gslc_masks(
+                mask_inputs, frequency=frequency, reader=read_gslc_exception_mask
+            )
+            qfsp_mask_file = mask_dir / f"combined_qfsp_mask_{frequency}.tif"
+            qfsp_mask.rio.to_raster(qfsp_mask_file, compress="LZW")
         except Exception as e:
             logger.warning(
-                f"Could not make the combined {frequency} GSLC mask: {e}; compressed"
-                " SLCs will not store a mask for it"
+                f"Could not make the combined {frequency} QFSP mask: {e};"
+                " compressed SLCs will not store a QFSP mask for it"
             )
-            mask_file = None
+            return None
+        return qfsp_mask_file
 
-        # Same for the QFSP mask, stored separately
-        qfsp_mask_file: Optional[Path] = None
-        if use_qfsp_mask:
-            try:
-                qfsp_mask = combine_gslc_masks(
-                    mask_inputs, frequency=frequency, reader=read_gslc_exception_mask
-                )
-                qfsp_mask_file = mask_dir / f"combined_qfsp_mask_{frequency}.tif"
-                qfsp_mask.rio.to_raster(qfsp_mask_file, compress="LZW")
-            except Exception as e:
-                logger.warning(
-                    f"Could not make the combined {frequency} QFSP mask: {e};"
-                    " compressed SLCs will not store a QFSP mask for it"
-                )
-                qfsp_mask_file = None
-        return mask_file, qfsp_mask_file
-
-    # One mask per frequency for all the compressed SLCs of this run: valid where
-    # every input is valid (the masks change from one acquisition to the next).
+    # One QFSP mask per frequency for all the compressed SLCs of this run: valid
+    # where every input is valid (the masks change from one acquisition to the next).
     with tempfile.TemporaryDirectory(dir=output_dir, prefix=".mask_") as mask_dir_name:
         mask_dir = Path(mask_dir_name)
-        mask_file, qfsp_mask_file = _make_masks(main_frequency, mask_dir)
-        extra_masks = {
-            frequency: _make_masks(frequency, mask_dir)
+        qfsp_mask_file = _make_qfsp_mask(main_frequency, mask_dir)
+        extra_qfsp_masks = {
+            frequency: _make_qfsp_mask(frequency, mask_dir)
             for frequency in (extra_comp_slc_dicts or {})
         }
         # Extra frequencies' compressed SLCs, by file name
@@ -2640,13 +2620,11 @@ def create_compressed_products(
                             f"No {frequency} compressed SLC for {comp_slc_file.name}"
                         )
                         continue
-                    extra_mask, extra_qfsp = extra_masks[frequency]
                     extras.append(
                         CompressedSLCFrequency(
                             other,
                             "/".join([*subdataset_parts, frequency, polarization]),
-                            extra_mask,
-                            extra_qfsp,
+                            extra_qfsp_masks[frequency],
                         )
                     )
                 c = CompressedSLCInfo(
@@ -2654,7 +2632,6 @@ def create_compressed_products(
                     output_dir,
                     cur_opera_cslc,
                     subdataset,
-                    mask_file,
                     qfsp_mask_file,
                     tuple(extras),
                     tuple(Path(f).name for f in source_gslcs),
