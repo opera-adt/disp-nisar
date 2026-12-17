@@ -56,6 +56,28 @@ def fast_round_mantissa(z: np.ndarray, keep_bits: int = 10) -> None:
     _round_bits_inplace(as_int, 23 - keep_bits)
 
 
+def set_nodata_to_nan(arr: np.ndarray) -> int:
+    """Set every zero and non-finite value of a float/complex array to NaN, in place.
+
+    dolphin marks nodata with 0 (and NaN), while the products use NaN. For a complex
+    array the whole sample becomes NaN (`nan+0j`, the fill value of the SLC datasets).
+
+    Parameters
+    ----------
+    arr : np.ndarray
+        float or complex array, modified in place.
+
+    Returns
+    -------
+    int
+        Number of samples set to NaN (including those that already were).
+
+    """
+    invalid = ~np.isfinite(arr) | (arr == 0)
+    arr[invalid] = np.nan
+    return int(invalid.sum())
+
+
 def _update_snaphu_conncomps(
     timeseries_paths: Sequence[Path],
     stitched_cor_paths: Sequence[Path],

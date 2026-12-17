@@ -914,3 +914,54 @@ def test_fast_round_mantissa_matches_dolphin(dtype, keep_bits):
     fast_round_mantissa(arr, keep_bits=keep_bits)
     view = np.uint32 if dtype == np.float32 else np.uint64
     np.testing.assert_array_equal(arr.view(view), expected.view(view))
+
+
+def test_set_nodata_to_nan_float_and_complex():
+    from disp_nisar._utils import set_nodata_to_nan
+
+    real = np.array([0.0, 1.5, np.nan, -2.0, np.inf], dtype=np.float32)
+    assert set_nodata_to_nan(real) == 3
+    np.testing.assert_array_equal(np.isnan(real), [True, False, True, False, True])
+    np.testing.assert_array_equal(real[[1, 3]], [1.5, -2.0])
+
+    cpx = np.array([0j, 1 + 1j, complex(np.nan, 0), 0 + 2j], dtype=np.complex64)
+    assert set_nodata_to_nan(cpx) == 2
+    np.testing.assert_array_equal(np.isnan(cpx), [True, False, True, False])
+    np.testing.assert_array_equal(cpx[[1, 3]], [1 + 1j, 0 + 2j])
+
+
+def test_compressed_slc_nodata_is_nan_not_zero(tmp_path):
+    """Zeros in the complex compressed SLC are NaN; the dispersion is unchanged."""
+    from osgeo import gdal
+
+    raster = _write_compressed_raster(tmp_path / "comp.tif", 300, 300, 10.0, 0.5)
+    ds = gdal.Open(str(raster), gdal.GA_Update)
+    slc = ds.GetRasterBand(1).ReadAsArray()
+    disp = ds.GetRasterBand(2).ReadAsArray()
+    slc[:2, :] = 0
+    disp[:2, :] = 0
+    ds.GetRasterBand(1).WriteArray(slc)
+    ds.GetRasterBand(2).WriteArray(disp)
+    ds = None
+
+    out = tmp_path / "out.h5"
+    with h5py.File(out, "w"):
+        pass
+    product._write_compressed_group(
+        out,
+        raster,
+        TEST_GSLC_FILE,
+        "/science/LSAR/GSLC/grids/frequencyA/HH",
+        None,
+        None,
+    )
+    with h5py.File(out) as hf:
+        grid = hf["/science/LSAR/GSLC/grids/frequencyA"]
+        hh = grid["HH"][()]
+        dispersion = grid["amplitude_dispersion"][()]
+    assert np.isnan(hh[:2]).all()
+    assert not (hh == 0).any()
+    assert np.isfinite(hh[2:]).all()
+    # Not a complex layer: left as it is (zeros stay zeros)
+    assert (dispersion[:2] == 0).all()
+    assert np.isfinite(dispersion).all()

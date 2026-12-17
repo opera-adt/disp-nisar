@@ -48,7 +48,7 @@ from ._common import (
 from ._masking import combine_gslc_masks, mask_on_grid, read_gslc_exception_mask
 from ._reference import ReferencePoint
 from ._streaming import open_h5_file
-from ._utils import extract_footprint, fast_round_mantissa
+from ._utils import extract_footprint, fast_round_mantissa, set_nodata_to_nan
 from .browse_image import make_browse_image_from_arr
 from .pge_runconfig import AlgorithmParameters, RunConfig
 from .product_info import DISPLACEMENT_PRODUCTS, ProductInfo
@@ -2214,6 +2214,8 @@ def _write_compressed_group(
             np.complex64
         )
         fast_round_mantissa(slc_block, keep_bits=10)
+        # dolphin's nodata is 0: the products use NaN
+        set_nodata_to_nan(slc_block)
         # Band 2: amplitude dispersion
         disp_block = io.load_gdal(comp_slc_file, band=2, rows=row_slice).real.astype(
             np.float32
