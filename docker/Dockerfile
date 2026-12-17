@@ -82,8 +82,8 @@ ARG MAMBA_DOCKERFILE_ACTIVATE=1
 # satisfies spurt's `numpy>=1.23`, so install without the constraint.
 RUN pip install git+https://github.com/isce-framework/spurt@v0.1.1
 # --no-deps because they are installed with conda
-RUN pip install rich rioxarray geopandas && pip install --no-deps git+https://github.com/opera-adt/opera-utils@v0.25.9
-RUN pip install tyro && pip install --no-deps git+https://github.com/isce-framework/dolphin@v0.43.1
+RUN pip install rich rioxarray geopandas && pip install --no-deps git+https://github.com/opera-adt/opera-utils@v0.26.0
+RUN pip install tyro && pip install --no-deps git+https://github.com/isce-framework/dolphin@v0.43.2
 
 COPY --chown=$MAMBA_USER:$MAMBA_USER . .
 RUN python -m pip install --no-deps .
