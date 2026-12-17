@@ -11,7 +11,7 @@ from dolphin import io, masking
 from dolphin._types import PathOrStr
 from dolphin.utils import DummyProcessPoolExecutor
 from dolphin.workflows.config import DisplacementWorkflow
-from dolphin.workflows.wrapped_phase import _get_mask
+from dolphin.workflows.wrapped_phase import _find_stack_nodata_mask, _get_mask
 
 from ._common import AMPLITUDE_DISPERSION_DSET, NISAR_DATASET_NAME
 from ._streaming import XarrayStackReader, is_remote_url
@@ -136,6 +136,7 @@ def run_frame_ps(cfg: DisplacementWorkflow) -> tuple[Path, Path]:
         layover_shadow_mask=layover_shadow_mask,
         cslc_file_list=non_compressed_slcs,
         subdataset=subdataset,
+        nodata_mask_file=_find_stack_nodata_mask(cfg.work_directory),
     )
     nodata_mask = masking.load_mask_as_numpy(mask_filename) if mask_filename else None
 
