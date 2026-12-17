@@ -55,31 +55,41 @@ def _main_diff_inputs(
 )
 def test_main_diff_is_opt_in(kwargs):
     cfg, pge_runconfig = _main_diff_inputs(**kwargs)
-    assert main._get_main_diff_options(cfg, pge_runconfig) is None
+    assert main._get_main_diff_options(pge_runconfig) is None
 
 
 def test_default_method_keeps_the_split_spectrum_workflow():
     assert IonosphereOptions().method == "main_side"
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"product_type": "DISP_NISAR_FORWARD"},
+        {"gslc_name": "compressed_20260101.h5"},
+    ],
+)
+def test_main_diff_accepts_forward_and_compressed_inputs(kwargs):
+    cfg, pge_runconfig = _main_diff_inputs(**kwargs)
+    assert main._get_main_diff_options(pge_runconfig).method == "main_diff"
+
+
 def test_main_diff_selected():
     cfg, pge_runconfig = _main_diff_inputs()
-    assert main._get_main_diff_options(cfg, pge_runconfig).method == "main_diff"
+    assert main._get_main_diff_options(pge_runconfig).method == "main_diff"
 
 
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
         ({"frequency": "frequencyB"}, "nominal frequencyA"),
-        ({"product_type": "DISP_NISAR_FORWARD"}, "historical GSLC stacks only"),
-        ({"gslc_name": "compressed_20260101.h5"}, "historical GSLC stacks only"),
         ({"iono_parameters": None}, "explicit frequencyB algorithm file"),
     ],
 )
 def test_main_diff_rejects_unsupported_runs(kwargs, message):
     cfg, pge_runconfig = _main_diff_inputs(**kwargs)
     with pytest.raises(ValueError, match=message):
-        main._get_main_diff_options(cfg, pge_runconfig)
+        main._get_main_diff_options(pge_runconfig)
 
 
 def test_nodata_mask_keeps_valid_zeros(tmp_path):
@@ -152,6 +162,8 @@ def main_diff_run(monkeypatch):
         seen.displacement = (cfg, debug, raise_on_empty)
         return outputs_b
 
+    seen.outputs_b = outputs_b
+
     def estimation(**kwargs):
         seen.estimation = kwargs
         return ["correction.tif"]
@@ -180,7 +192,6 @@ def _run_workflow(seen, gslcs=("g_20260101.h5", "g_20260113.h5"), products=None)
         mask_file="prepared_mask.tif",
         work_directory=Path("scratch"),
     )
-    pge_runconfig = SimpleNamespace(to_workflow=lambda **_kwargs: seen.cfg_b)
     full_outputs = SimpleNamespace(
         stitched_ifg_paths=["a.int.tif"],
         stitched_cor_paths=["a.cor.tif"],
@@ -188,26 +199,20 @@ def _run_workflow(seen, gslcs=("g_20260101.h5", "g_20260113.h5"), products=None)
     )
     return main._run_main_diff_workflow(
         cfg,
-        pge_runconfig,
+        seen.cfg_b,
         full_outputs,
+        seen.outputs_b,
         [Path("out/20260101_20260113.tif")] if products is None else products,
         IonosphereOptions(method="main_diff"),
-        False,
     )
 
 
-def test_main_diff_workflow_stops_frequency_b_at_stitched_ifgs(main_diff_run):
+def test_main_diff_workflow_uses_the_phase_linked_frequency_b(main_diff_run):
     assert _run_workflow(main_diff_run) == ["correction.tif"]
 
-    cfg_b = main_diff_run.cfg_b
-    assert main_diff_run.displacement == (cfg_b, False, False)
-    assert cfg_b.unwrap_options.run_unwrap is False
-    assert cfg_b.timeseries_options.run_inversion is False
-    assert cfg_b.timeseries_options.run_velocity is False
-    # The prepared mask, since the raw ancillary is a water distance map
-    assert cfg_b.mask_file == "prepared_mask.tif"
-    assert cfg_b.output_options.bounds == (1, 2, 3, 4)
-    assert cfg_b.output_options.epsg == 32611
+    # Phase linking of frequency B already ran in `run`: nothing runs it again here
+    assert main_diff_run.displacement is None
+    assert main_diff_run.estimation["band_b"].interferograms == ["b.int.tif"]
 
 
 def test_main_diff_workflow_passes_both_bands_and_the_reference(main_diff_run):
@@ -229,6 +234,32 @@ def test_main_diff_workflow_passes_both_bands_and_the_reference(main_diff_run):
 def test_main_diff_workflow_without_products_does_nothing(main_diff_run):
     assert _run_workflow(main_diff_run, products=[]) == []
     assert main_diff_run.displacement is None
+
+
+@pytest.mark.parametrize(
+    ("main_diff_options", "gunw_files", "expected"),
+    [
+        (object(), [], "main_diff"),
+        (None, [], "main_side"),
+        (None, [Path("gunw.h5")], "gunw"),
+    ],
+)
+def test_ionosphere_workflow_and_freqb_scratch_suffix(
+    main_diff_options, gunw_files, expected
+):
+    pge_runconfig = SimpleNamespace(
+        dynamic_ancillary_file_group=SimpleNamespace(gunw_files=gunw_files)
+    )
+    name = main._ionosphere_workflow(pge_runconfig, main_diff_options)
+    assert name == expected
+    assert (
+        main._FREQB_SCRATCH_SUFFIX[name]
+        == {
+            "main_diff": "_freqB_main_diff",
+            "main_side": "_freqB",
+            "gunw": "_freqB_gunw",
+        }[expected]
+    )
 
 
 def test_main_diff_workflow_rejects_other_unwrappers(main_diff_run):
@@ -330,3 +361,51 @@ def test_forward_mode_compressed():
     with pytest.raises(InputValidationError) as exc:
         _assert_forward_mode_compressed([_real("20240101"), _real("20240113")])
     assert exc.value.error_code == 2000
+
+
+def _compressed_h5(path, frequencies):
+    import h5py
+
+    with h5py.File(path, "w") as hf:
+        for f in frequencies:
+            hf.create_group(f"science/LSAR/GSLC/grids/{f}")
+    return path
+
+
+def test_compressed_slcs_need_a_frequency_b_group(tmp_path):
+    ok = _compressed_h5(
+        tmp_path / "compressed_20260101_20251201_20260101.h5",
+        ["frequencyA", "frequencyB"],
+    )
+    real = tmp_path / "NISAR_20260113T000000.h5"  # real GSLCs are not inspected
+    main._assert_compressed_slcs_have_frequency_b([ok, real])
+
+    old = _compressed_h5(
+        tmp_path / "compressed_20260201_20251201_20260201.h5", ["frequencyA"]
+    )
+    with pytest.raises(main.InputValidationError, match="frequencyB") as exc:
+        main._assert_compressed_slcs_have_frequency_b([ok, old, real])
+    assert exc.value.error_code == 2002
+
+
+def test_staged_gslc_is_reused_only_with_every_frequency(tmp_path):
+    import h5py
+
+    from disp_nisar import _remote_input
+
+    def staged(name, frequencies):
+        path = tmp_path / name
+        with h5py.File(path, "w") as hf:
+            for f in frequencies:
+                hf.create_group(f"/science/LSAR/GSLC/grids/{f}")
+        return path
+
+    both = ("frequencyA", "frequencyB")
+    only_a = staged("a.h5", ["frequencyA"])
+    ab = staged("ab.h5", both)
+    assert not _remote_input._is_staged(only_a, both)
+    assert _remote_input._is_staged(only_a, ("frequencyA",))
+    assert _remote_input._is_staged(ab, both)
+    assert not _remote_input._is_staged(tmp_path / "missing.h5", both)
+    (tmp_path / "empty.h5").touch()
+    assert not _remote_input._is_staged(tmp_path / "empty.h5", both)

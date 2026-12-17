@@ -210,12 +210,15 @@ def run_static_layers(
             creationOptions=["COMPRESS=LZW", "TILED=YES", "BIGTIFF=IF_SAFER"],
         )
 
-        logger.info(f"Downloading DEM to {dem_file}")
-        ds = gdal.Translate(str(dem_file), s3_dem_vrt, options=translate_options)
-        if ds is None:
-            raise RuntimeError("Failed to download DEM")
-        ds = None
-        logger.info(f"Auto-downloaded DEM: {dem_file}")
+        if dem_file.exists() and dem_file.stat().st_size > 0:
+            logger.info(f"Reusing existing DEM: {dem_file}")
+        else:
+            logger.info(f"Downloading DEM to {dem_file}")
+            ds = gdal.Translate(str(dem_file), s3_dem_vrt, options=translate_options)
+            if ds is None:
+                raise RuntimeError("Failed to download DEM")
+            ds = None
+            logger.info(f"Auto-downloaded DEM: {dem_file}")
 
     # Extract metadata from GSLC
     with h5py.File(gslc_file, "r") as hf:

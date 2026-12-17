@@ -135,6 +135,7 @@ def run_frame_ps(cfg: DisplacementWorkflow) -> tuple[Path, Path]:
         like_filename=like_file,
         layover_shadow_mask=layover_shadow_mask,
         cslc_file_list=non_compressed_slcs,
+        subdataset=subdataset,
     )
     nodata_mask = masking.load_mask_as_numpy(mask_filename) if mask_filename else None
 

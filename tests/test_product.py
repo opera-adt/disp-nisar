@@ -1,3 +1,4 @@
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -169,6 +170,252 @@ def test_compressed_slc_has_gslc_layout(tmp_path):
     assert out_disp.exists() and out_mean.exists()
 
 
+def test_compressed_slc_stores_both_frequencies(tmp_path):
+    """frequencyB is written next to frequencyA, laid out like a GSLC group."""
+    import numpy as np
+    from dolphin import io
+
+    from disp_nisar._common import gslc_dataset_name
+    from disp_nisar._ps import run_combine
+    from disp_nisar._utils import _frequency_to_wavelength
+
+    # The test GSLC only has frequencyA: give a copy a frequencyB center frequency
+    gslc = tmp_path / TEST_GSLC_FILE.name
+    shutil.copy(TEST_GSLC_FILE, gslc)
+    with h5py.File(gslc, "a") as hf:
+        for path in (
+            "/science/LSAR/GSLC/grids/frequencyB/centerFrequency",
+            "/science/LSAR/GSLC/metadata/sourceData/swaths/frequencyB/centerFrequency",
+        ):
+            hf.create_dataset(path, data=1.3e9)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    [out] = product.create_compressed_products(
+        {"": [TEST_OUTPUT_CGSLC_FILE]},
+        cslc_file_list=[gslc],
+        output_dir=out_dir,
+        # The test data has one raster; use it for both frequencies
+        extra_comp_slc_dicts={"frequencyB": {"": [TEST_OUTPUT_CGSLC_FILE]}},
+    )
+    names = (
+        "HH",
+        "amplitude_dispersion",
+        "xCoordinates",
+        "yCoordinates",
+        "xCoordinateSpacing",
+        "yCoordinateSpacing",
+        "projection",
+    )
+    with h5py.File(out) as hf:
+        for frequency in ("frequencyA", "frequencyB"):
+            grid = f"/science/LSAR/GSLC/grids/{frequency}"
+            for name in names:
+                assert f"{grid}/{name}" in hf, (frequency, name)
+        a = hf["/science/LSAR/GSLC/grids/frequencyA"]
+        b = hf["/science/LSAR/GSLC/grids/frequencyB"]
+        for name in ("HH", "amplitude_dispersion"):
+            assert a[name].dtype == b[name].dtype
+            assert a[name].shape == b[name].shape
+            assert a[name].chunks == b[name].chunks
+            assert (
+                dict(a[name].attrs.items()).keys() == dict(b[name].attrs.items()).keys()
+            )
+        # Each group has its own center frequency (and so wavelength), from the GSLC
+        assert b["centerFrequency"][()] != a["centerFrequency"][()]
+    assert _frequency_to_wavelength("frequencyB", out) == _frequency_to_wavelength(
+        "frequencyB", gslc
+    )
+
+    # Both are found where dolphin/`run_combine` look for them
+    shape = io.get_raster_xysize(TEST_OUTPUT_CGSLC_FILE)[::-1]
+    for frequency in ("frequencyA", "frequencyB"):
+        mean = tmp_path / f"mean_{frequency}.tif"
+        disp = tmp_path / f"disp_{frequency}.tif"
+        for f in (mean, disp):
+            io.write_arr(
+                arr=np.ones(shape, dtype="float32"),
+                output_name=f,
+                like_filename=TEST_OUTPUT_CGSLC_FILE,
+            )
+        out_disp, out_mean = run_combine(
+            mean,
+            disp,
+            [out],
+            num_slc=2,
+            subdataset=gslc_dataset_name(frequency, "HH"),
+        )
+        assert out_disp.exists() and out_mean.exists()
+
+
+def test_compressed_slc_frequency_b_keeps_its_own_grid(tmp_path):
+    """frequencyA and B have different shapes/spacings; each group follows its own."""
+    from osgeo import gdal
+
+    from disp_nisar._utils import get_nisar_frame_bbox
+
+    gdal.UseExceptions()
+    # frequencyB: same frame, 4x coarser in x (like a 5 m vs 20 m grid)
+    xsize, ysize = __import__("dolphin").io.get_raster_xysize(TEST_OUTPUT_CGSLC_FILE)
+    coarse = tmp_path / TEST_OUTPUT_CGSLC_FILE.name
+    gdal.Warp(
+        str(coarse),
+        str(TEST_OUTPUT_CGSLC_FILE),
+        width=xsize // 4,
+        height=ysize,
+        resampleAlg="near",
+    )
+    gslc = tmp_path / TEST_GSLC_FILE.name
+    shutil.copy(TEST_GSLC_FILE, gslc)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    [out] = product.create_compressed_products(
+        {"": [TEST_OUTPUT_CGSLC_FILE]},
+        cslc_file_list=[gslc],
+        output_dir=out_dir,
+        extra_comp_slc_dicts={"frequencyB": {"": [coarse]}},
+    )
+    with h5py.File(out) as hf:
+        a = hf["/science/LSAR/GSLC/grids/frequencyA"]
+        b = hf["/science/LSAR/GSLC/grids/frequencyB"]
+        assert a["HH"].shape == (ysize, xsize)
+        assert b["HH"].shape == (ysize, xsize // 4)
+        assert b["amplitude_dispersion"].shape == b["HH"].shape
+        assert b["xCoordinates"].shape == (xsize // 4,)
+        assert b["yCoordinates"].shape == (ysize,)
+        assert b["xCoordinateSpacing"][()] == pytest.approx(
+            4 * a["xCoordinateSpacing"][()], rel=0.01
+        )
+        assert b["yCoordinateSpacing"][()] == a["yCoordinateSpacing"][()]
+        dx_a = float(a["xCoordinateSpacing"][()])
+    # Each frequency's frame bounds agree with its own raster
+    _, bbox_a = get_nisar_frame_bbox(out, frequency="frequencyA")
+    _, bbox_b = get_nisar_frame_bbox(out, frequency="frequencyB")
+    assert bbox_b.left == pytest.approx(bbox_a.left, abs=dx_a * 5)
+
+
+def _write_two_frequency_gslc(path, grids):
+    """Small GSLC with a mask and QFSP mask per frequency.
+
+    `grids`: name -> (ny, nx, dx).
+    """
+    with h5py.File(path, "w") as hf:
+        for name, (ny, nx, dx) in grids.items():
+            g = hf.create_group(f"/science/LSAR/GSLC/grids/{name}")
+            g["xCoordinates"] = 500000.0 + dx * (np.arange(nx) + 0.5)
+            g["yCoordinates"] = 4000000.0 - 5.0 * (np.arange(ny) + 0.5)
+            g["xCoordinateSpacing"] = dx
+            g["yCoordinateSpacing"] = -5.0
+            g["projection"] = np.uint32(32611)
+            g["centerFrequency"] = 1.24e9 if name == "frequencyA" else 1.29e9
+            mask = np.ones((ny, nx), dtype=np.uint8)
+            mask[:, : nx // 4] = 0  # invalid strip, different per frequency
+            qfsp = np.ones((ny, nx), dtype=np.uint16)
+            qfsp[: ny // 4, :] = 0
+            g["mask"] = mask
+            g["inputDataExceptionMask"] = qfsp
+            g["HH"] = np.ones((ny, nx), dtype=np.complex64)
+
+
+def _write_compressed_raster(path, ny, nx, dx, value):
+    from osgeo import gdal
+
+    gdal.UseExceptions()
+    ds = gdal.GetDriverByName("GTiff").Create(str(path), nx, ny, 2, gdal.GDT_CFloat32)
+    ds.SetGeoTransform((500000.0, dx, 0.0, 4000000.0, 0.0, -5.0))
+    ds.SetProjection("EPSG:32611")
+    # Band 1: compressed SLC; band 2: amplitude dispersion
+    ds.GetRasterBand(1).WriteArray(np.full((ny, nx), 1 + 1j, dtype=np.complex64))
+    ds.GetRasterBand(2).WriteArray(np.full((ny, nx), value, dtype=np.complex64))
+    # Like dolphin's compressed SLCs: nodata is 0
+    for band in (1, 2):
+        ds.GetRasterBand(band).SetNoDataValue(0)
+    ds = None
+    return path
+
+
+def test_compressed_slc_frequency_b_stores_amplitude_and_masks(tmp_path):
+    """frequencyB gets the same datasets as frequencyA: SLC, dispersion, both masks."""
+    from dolphin import io
+
+    from disp_nisar._common import gslc_dataset_name
+    from disp_nisar._ps import run_combine
+
+    # At least one 256x256 HDF5 chunk per frequency; B is 4x coarser in x
+    grids = {"frequencyA": (256, 1024, 5.0), "frequencyB": (256, 256, 20.0)}
+    gslc = tmp_path / (
+        "NISAR_L2_PR_GSLC_034_034_A_019_4005_DHDH_A_20260101T130823_"
+        "20260101T130858_P05036_N_F_J_001.h5"
+    )
+    _write_two_frequency_gslc(gslc, grids)
+    comp = {}
+    for name, (ny, nx, dx), value in (
+        ("frequencyA", grids["frequencyA"], 0.25),
+        ("frequencyB", grids["frequencyB"], 0.5),
+    ):
+        folder = tmp_path / name
+        folder.mkdir()
+        comp[name] = _write_compressed_raster(
+            folder / "compressed_20260101_20251201_20260101.tif", ny, nx, dx, value
+        )
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    [out] = product.create_compressed_products(
+        {"": [comp["frequencyA"]]},
+        cslc_file_list=[gslc],
+        output_dir=out_dir,
+        extra_comp_slc_dicts={"frequencyB": {"": [comp["frequencyB"]]}},
+    )
+    with h5py.File(out) as hf:
+        for name, (ny, nx, _dx) in grids.items():
+            grid = hf[f"/science/LSAR/GSLC/grids/{name}"]
+            for dset in (
+                "HH",
+                "amplitude_dispersion",
+                "mask",
+                "inputDataExceptionMask",
+            ):
+                assert grid[dset].shape == (ny, nx), (name, dset)
+            # Dispersion values come from this frequency's own raster
+            expected = 0.25 if name == "frequencyA" else 0.5
+            np.testing.assert_allclose(
+                grid["amplitude_dispersion"][:], expected, rtol=1e-2
+            )
+            # Masks follow the GSLC encoding, on this frequency's grid
+            assert grid["mask"].dtype == np.uint8
+            assert grid["mask"][:, : nx // 4].max() == 0
+            assert grid["mask"][:, nx // 4 :].min() == 1
+            assert grid["inputDataExceptionMask"][: ny // 4, :].max() == 0
+            assert grid["inputDataExceptionMask"][ny // 4 :, :].min() == 1
+
+    # The amplitude of each frequency is found where `run_combine` reads it
+    for name, (ny, nx, dx) in grids.items():
+        mean = tmp_path / f"mean_{name}.tif"
+        disp = tmp_path / f"disp_{name}.tif"
+        for f in (mean, disp):
+            io.write_arr(
+                arr=np.ones((ny, nx), dtype="float32"),
+                output_name=f,
+                like_filename=comp[name],
+            )
+        out_disp, out_mean = run_combine(
+            mean, disp, [out], num_slc=2, subdataset=gslc_dataset_name(name, "HH")
+        )
+        assert out_disp.exists() and out_mean.exists()
+
+
+def test_compressed_slc_without_frequency_b_is_unchanged(tmp_path):
+    [out] = product.create_compressed_products(
+        {"": [TEST_OUTPUT_CGSLC_FILE]},
+        cslc_file_list=[TEST_GSLC_FILE],
+        output_dir=tmp_path,
+    )
+    with h5py.File(out) as hf:
+        assert list(hf["/science/LSAR/GSLC/grids"]) == ["frequencyA"]
+
+
 def test_nodata_mask_keeps_exact_zero_pixels():
     """The reference pixel is exactly 0.0 and must not be treated as nodata."""
     import numpy as np
@@ -274,6 +521,306 @@ def test_identification_polarization_follows_config(tmp_path, polarization):
         grp = hf[product.IDENTIFICATION_GROUP_NAME]
         for name in ("source_data_polarization", "product_data_polarization"):
             assert grp[name][()].decode() == polarization
+
+
+def _write_gslc_identification(path, **overrides):
+    """Write the GSLC entries that `_read_gslc_source_info` reads."""
+    base = "science/LSAR"
+    algorithms = "processingInformation/algorithms/softwareVersion"
+    values = {
+        f"{base}/identification/instrumentName": b"LSAR",
+        f"{base}/identification/lookDirection": b"Left",
+        f"{base}/identification/orbitPassDirection": b"Ascending",
+        f"{base}/identification/trackNumber": np.uint32(34),
+        f"{base}/identification/platformName": b"NISAR",
+        f"{base}/GSLC/metadata/{algorithms}": b"0.25.21",
+        f"{base}/GSLC/metadata/sourceData/{algorithms}": b"0.25.20",
+    }
+    values.update(overrides)
+    with h5py.File(path, "w") as hf:
+        for name, val in values.items():
+            if val is not None:
+                hf[name] = val
+    return path
+
+
+def test_read_gslc_source_info(tmp_path):
+    gslc = _write_gslc_identification(tmp_path / "gslc.h5")
+    assert product._read_gslc_source_info(gslc) == {
+        "instrument_name": "LSAR",
+        # Lowercase, as in the product specification
+        "look_direction": "left",
+        "orbit_pass_direction": "ascending",
+        "track_number": 34,
+        "relative_orbit_number": 34,
+        "platform_id": "NISAR",
+        "isce3_version": "0.25.21",
+        "nisar_reader_version": "0.25.20",
+    }
+
+
+def test_read_gslc_source_info_skips_missing_fields(tmp_path, caplog):
+    gslc = _write_gslc_identification(
+        tmp_path / "gslc.h5",
+        **{
+            "science/LSAR/identification/platformName": None,
+            "science/LSAR/identification/trackNumber": None,
+        },
+    )
+    with caplog.at_level("WARNING"):
+        info = product._read_gslc_source_info(gslc)
+    for missing in ("platform_id", "track_number", "relative_orbit_number"):
+        assert missing not in info
+    assert info["instrument_name"] == "LSAR"
+    assert "platformName" in caplog.text
+
+
+def test_read_gslc_source_info_on_test_gslc():
+    """The checked-in GSLC has no platformName: that one is skipped, not an error."""
+    info = product._read_gslc_source_info(TEST_GSLC_FILE)
+    assert info["instrument_name"] == "PALSAR"
+    assert info["look_direction"] == "right"
+    assert info["orbit_pass_direction"] == "ascending"
+    assert info["track_number"] == info["relative_orbit_number"] == 1
+    assert "platform_id" not in info
+    assert info["isce3_version"].startswith("0.19.0")
+
+
+def _identification_runconfig():
+    return SimpleNamespace(
+        input_file_group=SimpleNamespace(
+            frame_id=150, polarization="HH", gslc_file_list=[TEST_GSLC_FILE]
+        ),
+        product_path_group=SimpleNamespace(product_version="0.1"),
+    )
+
+
+def _create_identification(out, source_info):
+    import datetime
+
+    t = datetime.datetime(2024, 1, 1)
+    product._create_identification_group(
+        output_name=out,
+        pge_runconfig=_identification_runconfig(),
+        radar_wavelength=0.24,
+        reference_orbit_type="precise",
+        secondary_orbit_type="precise",
+        reference_start_time=t,
+        reference_end_time=t,
+        secondary_start_time=t,
+        secondary_end_time=t,
+        footprint_wkt="",
+        product_bounds=(0.0, 0.0, 1.0, 1.0),
+        num_nodata_pixels=0,
+        average_temporal_coherence=0.9,
+        processing_start_datetime=t,
+        source_info=source_info,
+    )
+
+
+def test_identification_has_source_gslc_fields(tmp_path):
+    out = tmp_path / "id.nc"
+    _create_identification(
+        out, product._read_gslc_source_info(_write_gslc_identification(tmp_path / "g"))
+    )
+    with h5py.File(out) as hf:
+        grp = hf[product.IDENTIFICATION_GROUP_NAME]
+        assert grp["instrument_name"][()].decode() == "LSAR"
+        assert grp["look_direction"][()].decode() == "left"
+        assert grp["orbit_pass_direction"][()].decode() == "ascending"
+        for name in ("relative_orbit_number", "track_number"):
+            assert grp[name].dtype == np.int64
+            assert grp[name].shape == ()
+            assert grp[name][()] == 34
+            assert grp[name].attrs["units"] == "unitless"
+        for name in (
+            "instrument_name",
+            "look_direction",
+            "orbit_pass_direction",
+            "relative_orbit_number",
+            "track_number",
+        ):
+            assert grp[name].attrs["description"]
+
+
+@pytest.mark.parametrize("source_info", [None, {}])
+def test_identification_without_source_info_has_no_source_gslc_fields(
+    tmp_path, source_info
+):
+    out = tmp_path / "id.nc"
+    _create_identification(out, source_info)
+    with h5py.File(out) as hf:
+        grp = hf[product.IDENTIFICATION_GROUP_NAME]
+        for name in (
+            "instrument_name",
+            "look_direction",
+            "orbit_pass_direction",
+            "relative_orbit_number",
+            "track_number",
+        ):
+            assert name not in grp
+        # The other fields are still there
+        assert grp["frame_id"][()] == 150
+
+
+@pytest.fixture
+def metadata_runconfig(tmp_path):
+    """Minimal objects `_create_metadata_group` needs, with a real algorithm file."""
+    from disp_nisar.pge_runconfig import AlgorithmParameters
+
+    algo_file = tmp_path / "algorithm_parameters.yaml"
+    algorithm_parameters = AlgorithmParameters()
+    algorithm_parameters.to_yaml(algo_file)
+    runconfig = SimpleNamespace(
+        dynamic_ancillary_file_group=SimpleNamespace(
+            algorithm_parameters_file=algo_file, gunw_files=["gunw.h5"]
+        ),
+        to_yaml=lambda ss: ss.write("pge: runconfig\n"),
+    )
+    dolphin_config = SimpleNamespace(
+        phase_linking=algorithm_parameters.phase_linking,
+        ps_options=algorithm_parameters.ps_options,
+        unwrap_options=algorithm_parameters.unwrap_options,
+        interferogram_network=algorithm_parameters.interferogram_network,
+        timeseries_options=algorithm_parameters.timeseries_options,
+        output_options=algorithm_parameters.output_options,
+        to_yaml=lambda ss: ss.write("dolphin: config\n"),
+    )
+    return runconfig, dolphin_config
+
+
+def _create_metadata(out, runconfig, dolphin_config, source_info):
+    with h5py.File(out, "w"):
+        pass
+    product._create_metadata_group(
+        output_name=out,
+        pge_runconfig=runconfig,
+        dolphin_config=dolphin_config,
+        source_info=source_info,
+    )
+
+
+def test_metadata_has_source_gslc_fields(tmp_path, metadata_runconfig):
+    runconfig, dolphin_config = metadata_runconfig
+    out = tmp_path / "meta.nc"
+    info = product._read_gslc_source_info(_write_gslc_identification(tmp_path / "g"))
+    _create_metadata(out, runconfig, dolphin_config, info)
+    with h5py.File(out) as hf:
+        grp = hf[product.METADATA_GROUP_NAME]
+        assert grp["platform_id"][()].decode() == "NISAR"
+        assert grp["source_data_software_ISCE3_version"][()].decode() == "0.25.21"
+        assert (
+            grp["source_data_software_nisar_reader_version"][()].decode() == "0.25.20"
+        )
+        for name in (
+            "platform_id",
+            "source_data_software_ISCE3_version",
+            "source_data_software_nisar_reader_version",
+        ):
+            assert grp[name].shape == ()
+            assert grp[name].attrs["description"]
+
+
+def test_metadata_doi_placeholders_are_always_written(tmp_path, metadata_runconfig):
+    runconfig, dolphin_config = metadata_runconfig
+    out = tmp_path / "meta.nc"
+    _create_metadata(out, runconfig, dolphin_config, None)
+    with h5py.File(out) as hf:
+        grp = hf[product.METADATA_GROUP_NAME]
+        for name in (
+            "algorithm_theoretical_basis_document_doi",
+            "product_landing_page_doi",
+        ):
+            assert grp[name].shape == ()
+            assert grp[name][()].decode() == "TBD"
+        # Taken from the GSLC: absent when there is no source info
+        for name in (
+            "platform_id",
+            "source_data_software_ISCE3_version",
+            "source_data_software_nisar_reader_version",
+        ):
+            assert name not in grp
+        # The ATBD document id is unchanged
+        assert (
+            grp["algorithm_theoretical_basis_document_id"][()].decode()
+            == "JPL D-108765"
+        )
+
+
+def _gslc_copy(tmp_path, date):
+    """A GSLC with `date` (YYYYMMDD) in its name, linked to the test GSLC."""
+    path = tmp_path / f"NISAR_L2_GSLC_NI_F150_{date}T061920Z_20240504T181714Z.h5"
+    path.symlink_to(TEST_GSLC_FILE)
+    return path
+
+
+def _source_gslc_file_list(file):
+    with h5py.File(file) as hf:
+        dset = hf["/science/LSAR/identification/source_gslc_file_list"]
+        assert dset.dtype.kind == "O"  # variable-length strings
+        return [x.decode() for x in dset[()]], dset.attrs["description"]
+
+
+def test_compressed_slc_source_gslc_file_list(tmp_path):
+    """Names of the real GSLCs between the start and end date, in date order."""
+    # The compressed SLC is `compressed_20060630_20230101_20230113`
+    in_range = [_gslc_copy(tmp_path, d) for d in ("20230113", "20230101", "20230107")]
+    reference = _gslc_copy(tmp_path, "20060630")  # has the reference date only
+    outside = _gslc_copy(tmp_path, "20230125")
+    compressed = tmp_path / "compressed_20230101_20221220_20230101.h5"
+    compressed.write_bytes(b"")  # a compressed input is never a source
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    [out] = product.create_compressed_products(
+        {"": [TEST_OUTPUT_CGSLC_FILE]},
+        cslc_file_list=[*in_range, reference, outside, compressed],
+        output_dir=out_dir,
+    )
+    names, description = _source_gslc_file_list(out)
+    assert names == sorted(p.name for p in in_range)
+    assert names == [
+        "NISAR_L2_GSLC_NI_F150_20230101T061920Z_20240504T181714Z.h5",
+        "NISAR_L2_GSLC_NI_F150_20230107T061920Z_20240504T181714Z.h5",
+        "NISAR_L2_GSLC_NI_F150_20230113T061920Z_20240504T181714Z.h5",
+    ]
+    # File names, not paths
+    assert all("/" not in n for n in names)
+    assert "GSLC" in description
+
+
+def test_compressed_slc_source_gslc_file_list_per_compressed_slc(tmp_path):
+    """Each compressed SLC of a run lists only its own date range."""
+    first = _gslc_copy(tmp_path, "20230101")
+    last = _gslc_copy(tmp_path, "20230113")
+    reference = _gslc_copy(tmp_path, "20060630")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    # Date range of the test compressed SLC: 20230101 to 20230113
+    [out] = product.create_compressed_products(
+        {"": [TEST_OUTPUT_CGSLC_FILE]},
+        cslc_file_list=[first, last, reference],
+        output_dir=out_dir,
+    )
+    names, _ = _source_gslc_file_list(out)
+    assert names == [first.name, last.name]
+
+
+def test_write_source_gslc_file_list_replaces_existing(tmp_path):
+    out = tmp_path / "c.h5"
+    with h5py.File(out, "w"):
+        pass
+    product._write_source_gslc_file_list(out, ["a.h5", "b.h5", "c.h5"])
+    product._write_source_gslc_file_list(out, ["d.h5"])
+    assert _source_gslc_file_list(out)[0] == ["d.h5"]
+
+
+def test_write_source_gslc_file_list_empty(tmp_path):
+    out = tmp_path / "c.h5"
+    with h5py.File(out, "w"):
+        pass
+    product._write_source_gslc_file_list(out, [])
+    assert _source_gslc_file_list(out)[0] == []
 
 
 def _make_strip_dsets(hf, shape, **overrides):

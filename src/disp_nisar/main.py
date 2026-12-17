@@ -18,7 +18,7 @@ from dolphin.utils import DummyProcessPoolExecutor, full_suffix, get_max_memory_
 from dolphin.workflows.config import DisplacementWorkflow
 from dolphin.workflows.displacement import OutputPaths
 from dolphin.workflows.displacement import run as run_displacement
-from opera_utils import get_dates, group_by_date
+from opera_utils import get_dates, group_by_date, is_remote_url
 
 from disp_nisar import __version__, product
 from disp_nisar._log import InputValidationError
@@ -71,7 +71,7 @@ def run(
     # Save the start for a metadata field
     processing_start_datetime = datetime.now(timezone.utc)
 
-    main_diff_options = _get_main_diff_options(cfg, pge_runconfig)
+    main_diff_options = _get_main_diff_options(pge_runconfig)
 
     # Add a check to fail if passed duplicate dates area passed
     _assert_no_duplicate_dates(cfg.cslc_file_list)
@@ -87,6 +87,7 @@ def run(
         if pge_runconfig.primary_executable.product_type == "DISP_NISAR_FORWARD":
             _assert_forward_mode_compressed(cfg.cslc_file_list)
         _assert_no_large_temporal_gaps(cfg.cslc_file_list)
+        _assert_compressed_slcs_have_frequency_b(cfg.cslc_file_list)
     else:
         logger.warning(
             "run_input_prechecks is false: skipping input-validation prechecks"
@@ -128,22 +129,21 @@ def run(
         cfg.cslc_file_list[0],
     )
 
-    _prepare_masks(
-        cfg,
-        pge_runconfig,
-        frequency=(
-            pge_runconfig.input_file_group.frequency
-            if isinstance(pge_runconfig.input_file_group.frequency, str)
-            else pge_runconfig.input_file_group.frequency.value
-        ),
-        use_qfsp_mask=use_qfsp_mask,
-    )
-
     # Build a layover/shadow mask from the GSLC radarGrid datacubes + DEM.
     # This replaces the OPERA-CSLC nodata-mask path (which doesn't apply to
     # NISAR) and gives wrapped_phase a real per-frame mask.
     dem_file = pge_runconfig.dynamic_ancillary_file_group.dem_file
-    if dem_file is not None and not cfg.layover_shadow_mask_files:
+    # The layover/shadow mask must NOT be applied in phase linking (it would also
+    # mask the compressed SLCs). Keep it out of `cfg.layover_shadow_mask_files`
+    # (which dolphin uses for PS selection + phase linking) and only apply it to
+    # the unwrapping mask, through `_prepare_masks`.
+    layover_shadow_mask_file: Path | None = (
+        Path(cfg.layover_shadow_mask_files[0])
+        if cfg.layover_shadow_mask_files
+        else None
+    )
+    cfg.layover_shadow_mask_files = []
+    if dem_file is not None and layover_shadow_mask_file is None:
         from disp_nisar._geometry import prepare_geometry_layers
 
         geometry_dir = cfg.work_directory / "geometry"
@@ -164,7 +164,7 @@ def run(
                 template_raster=template_raster,
                 n_workers=cfg.worker_settings.n_parallel_bursts or 4,
             )
-            cfg.layover_shadow_mask_files = [geometry_layers["layover_shadow_mask"]]
+            layover_shadow_mask_file = Path(geometry_layers["layover_shadow_mask"])
             cfg.correction_options.geometry_files = [
                 geometry_layers["incidence_angle"],
                 geometry_layers["los_east"],
@@ -183,6 +183,18 @@ def run(
             " mask generation"
         )
 
+    _prepare_masks(
+        cfg,
+        pge_runconfig,
+        frequency=(
+            pge_runconfig.input_file_group.frequency
+            if isinstance(pge_runconfig.input_file_group.frequency, str)
+            else pge_runconfig.input_file_group.frequency.value
+        ),
+        use_qfsp_mask=use_qfsp_mask,
+        layover_shadow_mask=layover_shadow_mask_file,
+    )
+
     if any("compressed" in f.name.lower() for f in cfg.cslc_file_list):
         # If we are passed Compressed SLCs, combine the old amplitudes with the
         # current real SLCs for a better estimate of amplitude dispersion for PS/SHPs
@@ -198,6 +210,30 @@ def run(
     # Run dolphin's displacement workflow
     # Note: For NISAR, there's no stitching needed since it's one huge frame
     out_paths = run_displacement(cfg=cfg, debug=debug, raise_on_empty=False)
+
+    # Phase link frequencyB right after frequencyA, whichever ionosphere workflow
+    # follows: both frequencies' compressed SLCs are stored in the products.
+    # Unwrapping/inversion of freqB stay where each workflow runs them.
+    ionosphere_workflow = _ionosphere_workflow(pge_runconfig, main_diff_options)
+    cfg_freqB = _setup_freq_b_workflow(
+        cfg, pge_runconfig, ionosphere_workflow, use_qfsp_mask, layover_shadow_mask_file
+    )
+    # Only phase linking + stitching: dolphin returns before unwrapping.
+    unwrap_freqB = cfg_freqB.unwrap_options.run_unwrap
+    inversion_freqB = cfg_freqB.timeseries_options.run_inversion
+    velocity_freqB = cfg_freqB.timeseries_options.run_velocity
+    cfg_freqB.unwrap_options.run_unwrap = False
+    cfg_freqB.timeseries_options.run_inversion = False
+    cfg_freqB.timeseries_options.run_velocity = False
+    logger.info(f"Phase linking frequencyB in {cfg_freqB.work_directory}")
+    out_paths_freqB_pl = run_displacement(
+        cfg=cfg_freqB, debug=debug, raise_on_empty=False
+    )
+    # Back to what the ionosphere workflow asked for
+    cfg_freqB.unwrap_options.run_unwrap = unwrap_freqB
+    cfg_freqB.timeseries_options.run_inversion = inversion_freqB
+    cfg_freqB.timeseries_options.run_velocity = velocity_freqB
+    comp_slc_dict_freqB = out_paths_freqB_pl.comp_slc_dict
 
     assert out_paths.timeseries_paths is not None
     assert out_paths.timeseries_residual_paths is not None
@@ -245,11 +281,11 @@ def run(
     if main_diff_options is not None:
         out_paths.ionospheric_corrections = _run_main_diff_workflow(
             cfg,
-            pge_runconfig,
+            cfg_freqB,
             full_out_paths,
+            out_paths_freqB_pl,
             out_paths.timeseries_paths,
             main_diff_options,
-            debug,
         )
     elif not pge_runconfig.dynamic_ancillary_file_group.gunw_files:
         from disp_nisar.ionosphere import (
@@ -258,34 +294,9 @@ def run(
         )
 
         # if GUNW are not specified, run splitspectrum based on freq.A/B
-        # load algorithm_ionosphere_parameters.yaml for freq.B
-        cfg_freqB = pge_runconfig.to_workflow(
-            frequency="frequencyB", scratch_suffix="_freqB"
-        )
-        # Mirror freqA spatial extent so freqB processes the same area
-        # pge_runconfig.py:521-523 always overwrites bounds from the frame_id lookup
-        cfg_freqB.output_options.bounds = cfg.output_options.bounds
-        cfg_freqB.output_options.bounds_epsg = cfg.output_options.bounds_epsg
-        cfg_freqB.output_options.epsg = cfg.output_options.epsg
-        # Do NOT pass the freqA (row, col) to freqB: freqB is on a different grid
-        # (different stride/posting), so the same indices point to a different
-        # place on the ground (and can land on an all-NaN area, which zeroes the
-        # whole freqB timeseries). Let dolphin pick a valid freqB reference;
-        # `estimate_pair_ionosphere` re-references freqB to the freqA reference
-        # point geographically after resampling onto the freqA grid.
-        cfg_freqB.timeseries_options.reference_point = None
-
-        # Build the GSLC/QFSP/water masks on the freqB grid (same steps as freqA)
-        _prepare_masks(
-            cfg_freqB,
-            pge_runconfig,
-            frequency="frequencyB",
-            use_qfsp_mask=use_qfsp_mask,
-        )
-
-        # Note: implement and test carying compressed slcs
-        # with forward/historical mode, for workflow with freqB
-        # probably keep it same as freqA to keep it consistent
+        # (cfg_freqB was set up, and phase linked, right after freqA)
+        # Phase linking and stitching are done: dolphin skips them when it finds
+        # their outputs, and runs the unwrapping and timeseries here.
         out_paths_freqB = run_displacement(
             cfg=cfg_freqB, debug=debug, raise_on_empty=False
         )
@@ -307,10 +318,9 @@ def run(
                 bad_pixel_mask=np.ma.nomask,
             )
 
-        # freqB only feeds split-spectrum ionosphere via its timeseries (built
-        # from the stitched result) and its compressed SLCs are not carried
-        # forward, so clear its per-block trees entirely.
-        # _prune_block_dirs(cfg_freqB.work_directory)
+        # freqB's compressed SLCs are saved in the products, so any pruning of its
+        # per-block trees has to keep `comp_slc_dict_freqB`.
+        # _prune_block_dirs(cfg_freqB.work_directory, comp_slc_dict_freqB files)
 
         # Run split-spectrum ionosphere estimation for freq.B and freq.A
         # use runconfigs as input to run_ionosphere_estimation.
@@ -358,6 +368,7 @@ def run(
         pge_runconfig=pge_runconfig,
         wavelength=wavelength,
         processing_start_datetime=processing_start_datetime,
+        comp_slc_dict_freqB=comp_slc_dict_freqB,
     )
 
     logger.info(f"Product type: {pge_runconfig.primary_executable.product_type}")
@@ -368,13 +379,82 @@ def run(
     logger.info(f"Current running disp_nisar version: {__version__}")
 
 
+def _ionosphere_workflow(
+    pge_runconfig: RunConfig, main_diff_options: IonosphereOptions | None
+) -> str:
+    """Name the ionosphere workflow of this run: main_diff, main_side or gunw."""
+    if main_diff_options is not None:
+        return "main_diff"
+    if pge_runconfig.dynamic_ancillary_file_group.gunw_files:
+        return "gunw"
+    return "main_side"
+
+
+# Scratch folder suffix of the frequencyB workflow, per ionosphere workflow
+_FREQB_SCRATCH_SUFFIX = {
+    "main_diff": "_freqB_main_diff",
+    "main_side": "_freqB",
+    "gunw": "_freqB_gunw",
+}
+
+
+def _setup_freq_b_workflow(
+    cfg: DisplacementWorkflow,
+    pge_runconfig: RunConfig,
+    ionosphere_workflow: str,
+    use_qfsp_mask: bool,
+    layover_shadow_mask: Path | None = None,
+) -> DisplacementWorkflow:
+    """Build the frequencyB workflow, on the same area as `cfg` (frequencyA)."""
+    cfg_freqB = pge_runconfig.to_workflow(
+        frequency="frequencyB",
+        scratch_suffix=_FREQB_SCRATCH_SUFFIX[ionosphere_workflow],
+    )
+    # Mirror freqA spatial extent so freqB processes the same area
+    # pge_runconfig.py:521-523 always overwrites bounds from the frame_id lookup
+    cfg_freqB.output_options.bounds = cfg.output_options.bounds
+    cfg_freqB.output_options.bounds_epsg = cfg.output_options.bounds_epsg
+    cfg_freqB.output_options.epsg = cfg.output_options.epsg
+    # Do NOT pass the freqA (row, col) to freqB: freqB is on a different grid
+    # (different stride/posting), so the same indices point to a different
+    # place on the ground (and can land on an all-NaN area, which zeroes the
+    # whole freqB timeseries). Let dolphin pick a valid freqB reference;
+    # `estimate_pair_ionosphere` re-references freqB to the freqA reference
+    # point geographically after resampling onto the freqA grid.
+    cfg_freqB.timeseries_options.reference_point = None
+
+    if ionosphere_workflow == "main_side":
+        # Build the GSLC/QFSP/water masks on the freqB grid (same steps as freqA).
+        # main_diff builds its own masks, and the GUNW run never unwraps freqB.
+        _prepare_masks(
+            cfg_freqB,
+            pge_runconfig,
+            frequency="frequencyB",
+            use_qfsp_mask=use_qfsp_mask,
+            layover_shadow_mask=layover_shadow_mask,
+        )
+
+    if any("compressed" in f.name.lower() for f in cfg_freqB.cslc_file_list):
+        # Same as freqA: combine the old amplitudes (stored in the freqB group of
+        # the compressed SLCs) with the current real SLCs.
+        logger.info("Combining old frequencyB amplitudes with current SLCs")
+        combined_dispersion_files, combined_mean_files = precompute_ps(cfg=cfg_freqB)
+        cfg_freqB.amplitude_dispersion_files = combined_dispersion_files
+        cfg_freqB.amplitude_mean_files = combined_mean_files
+    return cfg_freqB
+
+
 def _prepare_masks(
     cfg: DisplacementWorkflow,
     pge_runconfig: RunConfig,
     frequency: str,
     use_qfsp_mask: bool,
+    layover_shadow_mask: Path | None = None,
 ) -> None:
-    """Build the GSLC/QFSP/water masks for `frequency` and set `cfg.mask_file`.
+    """Build the GSLC/QFSP/water/layover-shadow masks and set `cfg.mask_file`.
+
+    `cfg.mask_file` is used for unwrapping (and timeseries); the layover/shadow
+    mask is deliberately kept out of phase linking.
 
     The masks are created on the grid of `frequency` (using the strides of
     `cfg.output_options`) and written in `cfg.work_directory`.
@@ -459,9 +539,32 @@ def _prepare_masks(
     else:
         water_binary_mask = None
 
+    # Layover/shadow mask: warp onto the (strided) GSLC mask grid
+    layover_mask_matched: Path | None = None
+    if layover_shadow_mask is not None:
+        if gslc_mask_file is not None:
+            layover_mask_matched = (
+                cfg.work_directory / "layover_shadow_mask_matched.tif"
+            )
+            logger.info("Warping layover/shadow mask to match GSLC mask grid")
+            stitching.warp_to_match(
+                input_file=layover_shadow_mask,
+                match_file=gslc_mask_file,
+                output_file=layover_mask_matched,
+            )
+        else:
+            layover_mask_matched = Path(layover_shadow_mask)
+
     # Combine masks for unwrapping (all in GSLC native CRS)
     masks_to_combine = [
-        f for f in (gslc_mask_file, qfsp_mask_file, water_binary_mask) if f is not None
+        f
+        for f in (
+            gslc_mask_file,
+            qfsp_mask_file,
+            water_binary_mask,
+            layover_mask_matched,
+        )
+        if f is not None
     ]
     if len(masks_to_combine) > 1:
         combined_mask_file = cfg.work_directory / "water_gslc_combined_mask.tif"
@@ -479,9 +582,7 @@ def _prepare_masks(
         logger.info("Using %s for unwrapping", masks_to_combine[0].name)
 
 
-def _get_main_diff_options(
-    cfg: DisplacementWorkflow, pge_runconfig: RunConfig
-) -> IonosphereOptions | None:
+def _get_main_diff_options(pge_runconfig: RunConfig) -> IonosphereOptions | None:
     """Return the options when this run uses main_diff, otherwise None.
 
     Runs with GUNW inputs read the phase screen from those products, and
@@ -500,13 +601,6 @@ def _get_main_diff_options(
         return None
     if pge_runconfig.input_file_group.frequency != "frequencyA":
         raise ValueError("main_diff requires a nominal frequencyA workflow")
-    if pge_runconfig.primary_executable.product_type == "DISP_NISAR_FORWARD" or any(
-        "compressed" in f.name.lower() for f in cfg.cslc_file_list
-    ):
-        raise ValueError(
-            "main_diff supports uncompressed historical GSLC stacks only;"
-            " forward/compressed A/B state is not yet supported"
-        )
     if (
         pge_runconfig.dynamic_ancillary_file_group.ionosphere_algorithm_parameters_file
         is None
@@ -517,24 +611,22 @@ def _get_main_diff_options(
 
 def _run_main_diff_workflow(
     cfg: DisplacementWorkflow,
-    pge_runconfig: RunConfig,
+    cfg_b: DisplacementWorkflow,
     full_outputs: OutputPaths,
+    out_b: OutputPaths,
     product_paths: list[Path],
     options: IonosphereOptions,
-    debug: bool,
 ) -> list[Path]:
-    """Run B through stitched IFGs, then estimate A/(A-B) corrections."""
+    """Estimate A/(A-B) corrections from the stitched IFGs of both frequencies.
+
+    `cfg_b` and `out_b` are the frequencyB workflow and its outputs, which already
+    ran phase linking and stitching (the unwrapping is done per pair here).
+    """
     from disp_nisar.ionosphere.gslc import get_center_frequencies
     from disp_nisar.ionosphere.main_diff import BandInputs, run_main_diff_estimation
 
     if not product_paths:
         return []
-    cfg_b = pge_runconfig.to_workflow(
-        frequency="frequencyB", scratch_suffix="_freqB_main_diff"
-    )
-    cfg_b.output_options.bounds = cfg.output_options.bounds
-    cfg_b.output_options.bounds_epsg = cfg.output_options.bounds_epsg
-    cfg_b.output_options.epsg = cfg.output_options.epsg
     method = getattr(
         cfg_b.unwrap_options.unwrap_method, "value", cfg_b.unwrap_options.unwrap_method
     )
@@ -543,12 +635,6 @@ def _run_main_diff_workflow(
             "main_diff requires snaphu or whirlwind in the frequencyB "
             f"algorithm file; received {method!r}"
         )
-    # Reuse the prepared binary mask, not the raw water-distance ancillary.
-    cfg_b.mask_file = cfg.mask_file
-    cfg_b.unwrap_options.run_unwrap = False
-    cfg_b.timeseries_options.run_inversion = False
-    cfg_b.timeseries_options.run_velocity = False
-    out_b = run_displacement(cfg=cfg_b, debug=debug, raise_on_empty=False)
     gslc_by_date = {}
     frequencies = None
     for path in cfg.cslc_file_list:
@@ -649,6 +735,7 @@ def create_products(
     pge_runconfig: RunConfig,
     wavelength: float,
     processing_start_datetime: datetime | None = None,
+    comp_slc_dict_freqB: Mapping[str, Sequence[Path]] | None = None,
 ):
     """Create NetCDF products from the outputs of dolphin's displacement workflow.
 
@@ -664,6 +751,9 @@ def create_products(
         The wavelength in which the data is acquired
     processing_start_datetime : datetime.datetime, optional
         The processing start datetime. If not provided, datetime.now() is used.
+    comp_slc_dict_freqB : dict[str, list[Path]], optional
+        Compressed SLCs of frequencyB. When given, they are stored in the same
+        compressed SLC products as frequencyA's, as a `frequencyB` group.
 
 
     """
@@ -818,6 +908,9 @@ def create_products(
             cslc_file_list=cfg.cslc_file_list,
             subdataset=cfg.input_options.subdataset,
             use_qfsp_mask=algorithm_parameters.use_qfsp_mask,
+            extra_comp_slc_dicts=(
+                {"frequencyB": comp_slc_dict_freqB} if comp_slc_dict_freqB else None
+            ),
         )
 
 
@@ -1107,6 +1200,42 @@ def _assert_forward_mode_compressed(input_file_list: Sequence[Path]) -> None:
             "Forward mode requires at least one compressed GSLC (CCSLC) in the"
             " input GSLC list, but none was found.",
             error_code=2000,
+        )
+
+
+def _assert_compressed_slcs_have_frequency_b(input_file_list: Sequence[Path]) -> None:
+    """Assert every compressed SLC stores a frequencyB group.
+
+    frequencyB is phase linked in every run, and its compressed SLCs are read back
+    in the next one, so compressed SLCs made before frequencyB was stored (with a
+    `frequencyA` group only) cannot be used as input.
+
+    Raises
+    ------
+    InputValidationError
+        If a compressed SLC has no frequencyB SLC dataset (error_code=2002).
+
+    """
+    import h5py
+
+    missing = []
+    for f in input_file_list:
+        if "compressed" not in Path(f).name.lower() or is_remote_url(f):
+            continue
+        try:
+            with h5py.File(f, "r") as hf:
+                has_b = "science/LSAR/GSLC/grids/frequencyB" in hf
+        except OSError:
+            continue  # not an HDF5 file we can inspect; let the workflow report it
+        if not has_b:
+            missing.append(Path(f).name)
+    if missing:
+        raise InputValidationError(
+            "Compressed SLC(s) without a frequencyB group (made before frequencyB"
+            " was stored): "
+            + ", ".join(missing)
+            + ". Reprocess them to get both frequencies.",
+            error_code=2002,
         )
 
 
