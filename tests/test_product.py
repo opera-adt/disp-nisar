@@ -444,16 +444,29 @@ def test_nodata_mask_keeps_exact_zero_pixels():
     assert not product.nodata_mask(np.ma.masked_array(np.zeros((2, 2)))).any()
 
 
-def test_compressed_slc_stores_combined_mask(tmp_path):
-    """The compressed SLC stores the combined input mask as a GSLC-style `mask`."""
+def test_compressed_slc_mask_can_be_combined_in_the_next_run(tmp_path):
+    """The stored `mask` is the data footprint, read back like a GSLC mask."""
     import numpy as np
     from dolphin import io
+    from osgeo import gdal
 
     from disp_nisar._masking import combine_gslc_masks, read_gslc_validity_mask
 
     xsize, ysize = io.get_raster_xysize(TEST_OUTPUT_CGSLC_FILE)
     gt = io.get_raster_gt(TEST_OUTPUT_CGSLC_FILE)
     epsg = io.get_raster_crs(TEST_OUTPUT_CGSLC_FILE).to_epsg()
+
+    # Zero the first rows and columns of a copy of the compressed SLC raster
+    comp = tmp_path / TEST_OUTPUT_CGSLC_FILE.name
+    shutil.copy(TEST_OUTPUT_CGSLC_FILE, comp)
+    ds = gdal.Open(str(comp), gdal.GA_Update)
+    band = ds.GetRasterBand(1)
+    slc = band.ReadAsArray()
+    slc[:5, :] = 0
+    slc[:, :7] = 0
+    band.WriteArray(slc)
+    ds = None
+    expected = np.isfinite(slc) & (slc != 0)
 
     def make_input(name, mask):
         path = tmp_path / name
@@ -465,29 +478,22 @@ def test_compressed_slc_stores_combined_mask(tmp_path):
             g["projection"] = np.int32(epsg)
         return path
 
-    m1 = np.ones((ysize, xsize), dtype="uint8")
-    m1[:5, :] = 0
-    m2 = np.ones((ysize, xsize), dtype="uint8")
-    m2[:, :7] = 255
     # The first input has the date of the compressed SLC, so its metadata is copied
-    in1 = make_input("NISAR_L2_GSLC_NI_F150_20060630T061920Z_20240504T181714Z.h5", m1)
-    in2 = make_input("NISAR_L2_GSLC_NI_F150_20060712T061920Z_20240504T181714Z.h5", m2)
+    in1 = make_input(
+        "NISAR_L2_GSLC_NI_F150_20060630T061920Z_20240504T181714Z.h5",
+        np.ones((ysize, xsize), dtype="uint8"),
+    )
 
     [out] = product.create_compressed_products(
-        {"": [TEST_OUTPUT_CGSLC_FILE]},
-        cslc_file_list=[in1, in2],
-        output_dir=tmp_path,
+        {"": [comp]}, cslc_file_list=[in1], output_dir=tmp_path
     )
     # Not left behind in the output directory
     assert not list(tmp_path.glob(".mask_*"))
 
     with h5py.File(out) as hf:
         stored = hf["/science/LSAR/GSLC/grids/frequencyA/mask"][:]
-    expected = np.ones((ysize, xsize), dtype="uint8")
-    expected[:5, :] = 0
-    expected[:, :7] = 0
-    np.testing.assert_array_equal(stored >= 1, expected.astype(bool))
     assert stored.dtype == np.uint8
+    np.testing.assert_array_equal(stored >= 1, expected)
 
     # Read back like a GSLC mask, and combine it with a new acquisition in the next run
     np.testing.assert_array_equal(read_gslc_validity_mask(out).values, expected)
@@ -967,7 +973,6 @@ def test_compressed_slc_nodata_is_nan_not_zero(tmp_path):
         raster,
         TEST_GSLC_FILE,
         "/science/LSAR/GSLC/grids/frequencyA/HH",
-        None,
         None,
     )
     with h5py.File(out) as hf:
