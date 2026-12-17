@@ -13,6 +13,8 @@ from typing import NamedTuple
 import numpy as np
 from dolphin import PathOrStr, io, stitching
 from dolphin._log import log_runtime, setup_logging
+from dolphin.io import VRTStack
+from dolphin.masking import STACK_NODATA_MASK_NAME, create_stack_nodata_mask
 from dolphin.unwrap._utils import create_combined_mask
 from dolphin.utils import DummyProcessPoolExecutor, full_suffix, get_max_memory_usage
 from dolphin.workflows.config import DisplacementWorkflow
@@ -194,6 +196,10 @@ def run(
         use_qfsp_mask=use_qfsp_mask,
         layover_shadow_mask=layover_shadow_mask_file,
     )
+
+    # One nodata mask for the whole frequencyA stack, used by the PS selection and
+    # by phase linking of every block
+    _prepare_nodata_mask(cfg)
 
     if any("compressed" in f.name.lower() for f in cfg.cslc_file_list):
         # If we are passed Compressed SLCs, combine the old amplitudes with the
@@ -434,6 +440,9 @@ def _setup_freq_b_workflow(
             layover_shadow_mask=layover_shadow_mask,
         )
 
+    # One nodata mask for the whole frequencyB stack (its own grid)
+    _prepare_nodata_mask(cfg_freqB)
+
     if any("compressed" in f.name.lower() for f in cfg_freqB.cslc_file_list):
         # Same as freqA: combine the old amplitudes (stored in the freqB group of
         # the compressed SLCs) with the current real SLCs.
@@ -442,6 +451,35 @@ def _setup_freq_b_workflow(
         cfg_freqB.amplitude_dispersion_files = combined_dispersion_files
         cfg_freqB.amplitude_mean_files = combined_mean_files
     return cfg_freqB
+
+
+def _prepare_nodata_mask(cfg: DisplacementWorkflow) -> None:
+    """Make the nodata mask of the input stack once, in the work directory.
+
+    The mask is valid only where every input (GSLCs and compressed SLCs) has data,
+    which is what phase linking and the compressed SLC end up with. dolphin finds it
+    by its name in the work directory and reuses it for the PS selection and the
+    phase linking of every block, instead of each of them making their own. An
+    existing file is reused if it was made from the same inputs.
+
+    If it cannot be made (e.g. remote inputs), each block makes its own as before.
+    """
+    try:
+        stack = VRTStack(
+            cfg.cslc_file_list,
+            subdataset=cfg.input_options.subdataset,
+            outfile=cfg.work_directory / "frame_slc_stack.vrt",
+        )
+        create_stack_nodata_mask(
+            stack_file=stack.outfile,
+            output_file=cfg.work_directory / STACK_NODATA_MASK_NAME,
+            source_key="|".join(Path(f).name for f in cfg.cslc_file_list),
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            f"Could not make the nodata mask of the stack: {e}; each block will make"
+            " its own"
+        )
 
 
 def _prepare_masks(

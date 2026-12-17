@@ -409,3 +409,55 @@ def test_staged_gslc_is_reused_only_with_every_frequency(tmp_path):
     assert not _remote_input._is_staged(tmp_path / "missing.h5", both)
     (tmp_path / "empty.h5").touch()
     assert not _remote_input._is_staged(tmp_path / "empty.h5", both)
+
+
+def test_prepare_nodata_mask_is_made_once_in_the_work_directory(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from dolphin.masking import STACK_NODATA_MASK_NAME
+
+    from disp_nisar import main
+
+    calls = []
+    stacks = []
+
+    class _Stack:
+        def __init__(self, files, subdataset, outfile):
+            self.outfile = outfile
+            stacks.append((files, subdataset))
+
+    def _create(stack_file, output_file, source_key=None):
+        calls.append((output_file, source_key, stack_file))
+        return output_file
+
+    monkeypatch.setattr(main, "VRTStack", _Stack)
+    monkeypatch.setattr(main, "create_stack_nodata_mask", _create)
+    cfg = SimpleNamespace(
+        work_directory=tmp_path,
+        cslc_file_list=[tmp_path / "a.h5", tmp_path / "compressed_b.h5"],
+        input_options=SimpleNamespace(subdataset="x"),
+    )
+    main._prepare_nodata_mask(cfg)
+    assert calls == [(
+        tmp_path / STACK_NODATA_MASK_NAME,
+        "a.h5|compressed_b.h5",
+        tmp_path / "frame_slc_stack.vrt",
+    )]
+    assert stacks == [(cfg.cslc_file_list, "x")]
+
+
+def test_prepare_nodata_mask_failure_is_not_fatal(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from disp_nisar import main
+
+    def _boom(files, subdataset, outfile):
+        raise RuntimeError(f"cannot open {len(files)} {subdataset} {outfile}")
+
+    monkeypatch.setattr(main, "VRTStack", _boom)
+    cfg = SimpleNamespace(
+        work_directory=tmp_path,
+        cslc_file_list=[tmp_path / "a.h5"],
+        input_options=SimpleNamespace(subdataset="x"),
+    )
+    main._prepare_nodata_mask(cfg)  # each block makes its own mask instead
