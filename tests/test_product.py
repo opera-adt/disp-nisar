@@ -318,6 +318,18 @@ def _write_two_frequency_gslc(path, grids):
             g["HH"] = np.ones((ny, nx), dtype=np.complex64)
 
 
+def _zero_columns(path, ncols):
+    """Set the first `ncols` columns of the SLC band of a compressed raster to 0."""
+    from osgeo import gdal
+
+    ds = gdal.Open(str(path), gdal.GA_Update)
+    band = ds.GetRasterBand(1)
+    arr = band.ReadAsArray()
+    arr[:, :ncols] = 0
+    band.WriteArray(arr)
+    ds = None
+
+
 def _write_compressed_raster(path, ny, nx, dx, value):
     from osgeo import gdal
 
@@ -359,6 +371,7 @@ def test_compressed_slc_frequency_b_stores_amplitude_and_masks(tmp_path):
         comp[name] = _write_compressed_raster(
             folder / "compressed_20260101_20251201_20260101.tif", ny, nx, dx, value
         )
+        _zero_columns(comp[name], nx // 4)
     out_dir = tmp_path / "out"
     out_dir.mkdir()
 
@@ -383,7 +396,9 @@ def test_compressed_slc_frequency_b_stores_amplitude_and_masks(tmp_path):
             np.testing.assert_allclose(
                 grid["amplitude_dispersion"][:], expected, rtol=1e-2
             )
-            # Masks follow the GSLC encoding, on this frequency's grid
+            # `mask` follows the GSLC encoding, and is the data footprint of this very
+            # compressed SLC (here: its left quarter is zero); the QFSP mask is the
+            # combined one of the GSLCs
             assert grid["mask"].dtype == np.uint8
             assert grid["mask"][:, : nx // 4].max() == 0
             assert grid["mask"][:, nx // 4 :].min() == 1
@@ -429,16 +444,29 @@ def test_nodata_mask_keeps_exact_zero_pixels():
     assert not product.nodata_mask(np.ma.masked_array(np.zeros((2, 2)))).any()
 
 
-def test_compressed_slc_stores_combined_mask(tmp_path):
-    """The compressed SLC stores the combined input mask as a GSLC-style `mask`."""
+def test_compressed_slc_mask_can_be_combined_in_the_next_run(tmp_path):
+    """The stored `mask` is the data footprint, read back like a GSLC mask."""
     import numpy as np
     from dolphin import io
+    from osgeo import gdal
 
     from disp_nisar._masking import combine_gslc_masks, read_gslc_validity_mask
 
     xsize, ysize = io.get_raster_xysize(TEST_OUTPUT_CGSLC_FILE)
     gt = io.get_raster_gt(TEST_OUTPUT_CGSLC_FILE)
     epsg = io.get_raster_crs(TEST_OUTPUT_CGSLC_FILE).to_epsg()
+
+    # Zero the first rows and columns of a copy of the compressed SLC raster
+    comp = tmp_path / TEST_OUTPUT_CGSLC_FILE.name
+    shutil.copy(TEST_OUTPUT_CGSLC_FILE, comp)
+    ds = gdal.Open(str(comp), gdal.GA_Update)
+    band = ds.GetRasterBand(1)
+    slc = band.ReadAsArray()
+    slc[:5, :] = 0
+    slc[:, :7] = 0
+    band.WriteArray(slc)
+    ds = None
+    expected = np.isfinite(slc) & (slc != 0)
 
     def make_input(name, mask):
         path = tmp_path / name
@@ -450,29 +478,22 @@ def test_compressed_slc_stores_combined_mask(tmp_path):
             g["projection"] = np.int32(epsg)
         return path
 
-    m1 = np.ones((ysize, xsize), dtype="uint8")
-    m1[:5, :] = 0
-    m2 = np.ones((ysize, xsize), dtype="uint8")
-    m2[:, :7] = 255
     # The first input has the date of the compressed SLC, so its metadata is copied
-    in1 = make_input("NISAR_L2_GSLC_NI_F150_20060630T061920Z_20240504T181714Z.h5", m1)
-    in2 = make_input("NISAR_L2_GSLC_NI_F150_20060712T061920Z_20240504T181714Z.h5", m2)
+    in1 = make_input(
+        "NISAR_L2_GSLC_NI_F150_20060630T061920Z_20240504T181714Z.h5",
+        np.ones((ysize, xsize), dtype="uint8"),
+    )
 
     [out] = product.create_compressed_products(
-        {"": [TEST_OUTPUT_CGSLC_FILE]},
-        cslc_file_list=[in1, in2],
-        output_dir=tmp_path,
+        {"": [comp]}, cslc_file_list=[in1], output_dir=tmp_path
     )
     # Not left behind in the output directory
     assert not list(tmp_path.glob(".mask_*"))
 
     with h5py.File(out) as hf:
         stored = hf["/science/LSAR/GSLC/grids/frequencyA/mask"][:]
-    expected = np.ones((ysize, xsize), dtype="uint8")
-    expected[:5, :] = 0
-    expected[:, :7] = 0
-    np.testing.assert_array_equal(stored >= 1, expected.astype(bool))
     assert stored.dtype == np.uint8
+    np.testing.assert_array_equal(stored >= 1, expected)
 
     # Read back like a GSLC mask, and combine it with a new acquisition in the next run
     np.testing.assert_array_equal(read_gslc_validity_mask(out).values, expected)
@@ -953,7 +974,6 @@ def test_compressed_slc_nodata_is_nan_not_zero(tmp_path):
         TEST_GSLC_FILE,
         "/science/LSAR/GSLC/grids/frequencyA/HH",
         None,
-        None,
     )
     with h5py.File(out) as hf:
         grid = hf["/science/LSAR/GSLC/grids/frequencyA"]
@@ -965,3 +985,52 @@ def test_compressed_slc_nodata_is_nan_not_zero(tmp_path):
     # Not a complex layer: left as it is (zeros stay zeros)
     assert (dispersion[:2] == 0).all()
     assert np.isfinite(dispersion).all()
+
+
+def test_compressed_slc_mask_is_made_from_its_own_data(tmp_path, monkeypatch):
+    """`mask` is the data footprint at full resolution, not a GSLC mask resampled."""
+    from osgeo import gdal
+
+    readers = []
+
+    def _combine(files, frequency, reader=None):
+        readers.append(getattr(reader, "__name__", "validity"))
+        raise RuntimeError(f"no GSLC masks in this test ({len(files)} {frequency})")
+
+    monkeypatch.setattr(product, "combine_gslc_masks", _combine)
+
+    # A GSLC dated like the reference date of the compressed SLC
+    gslc = tmp_path / (
+        "NISAR_L2_PR_GSLC_034_034_A_019_4005_DHDH_A_20260101T130823_"
+        "20260101T130858_P05036_N_F_J_001.h5"
+    )
+    _write_two_frequency_gslc(gslc, {"frequencyA": (300, 700, 5.0)})
+    comp = _write_compressed_raster(
+        tmp_path / "compressed_20260101_20251201_20260101.tif", 300, 700, 5.0, 0.25
+    )
+    # An invalid area with a diagonal edge and a one-pixel hole: only the data
+    # itself can describe these at full resolution
+    ds = gdal.Open(str(comp), gdal.GA_Update)
+    band = ds.GetRasterBand(1)
+    slc = band.ReadAsArray()
+    rows, cols = np.indices(slc.shape)
+    expected = ~((cols < 100 + rows // 3) | ((rows == 250) & (cols == 400)))
+    slc[~expected] = 0
+    band.WriteArray(slc)
+    ds = None
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    [out] = product.create_compressed_products(
+        {"": [comp]}, cslc_file_list=[gslc], output_dir=out_dir
+    )
+    with h5py.File(out) as hf:
+        grid = hf["/science/LSAR/GSLC/grids/frequencyA"]
+        mask = grid["mask"][()]
+        hh = grid["HH"][()]
+    assert mask.dtype == np.uint8
+    np.testing.assert_array_equal(mask.astype(bool), expected)
+    # The mask and the NaNs of the SLC are the same footprint
+    np.testing.assert_array_equal(np.isfinite(hh), expected)
+    # The validity mask is not read from the GSLCs any more (only the QFSP one is)
+    assert "validity" not in readers

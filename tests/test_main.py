@@ -411,45 +411,107 @@ def test_staged_gslc_is_reused_only_with_every_frequency(tmp_path):
     assert not _remote_input._is_staged(tmp_path / "empty.h5", both)
 
 
-def test_prepare_nodata_mask_is_made_once_in_the_work_directory(tmp_path, monkeypatch):
-    from types import SimpleNamespace
+def _write_mask_tif(path, arr, x0, y0, dx, dy):
+    """uint8 GeoTIFF on EPSG:32611; `dy` is the (positive) row spacing."""
+    from osgeo import gdal
 
-    from dolphin.masking import STACK_NODATA_MASK_NAME
+    ds = gdal.GetDriverByName("GTiff").Create(
+        str(path), arr.shape[1], arr.shape[0], 1, gdal.GDT_Byte
+    )
+    ds.SetGeoTransform((x0, dx, 0.0, y0, 0.0, -dy))
+    ds.SetProjection("EPSG:32611")
+    ds.GetRasterBand(1).WriteArray(arr)
+    ds = None
+    return path
 
-    from disp_nisar import main
 
-    calls = []
+def _fake_stack(monkeypatch, stack_file=None):
+    """Make `main.VRTStack` a stand-in whose `outfile` is `stack_file` (5 m grid)."""
     stacks = []
 
     class _Stack:
         def __init__(self, files, subdataset, outfile):
-            self.outfile = outfile
+            self.outfile = stack_file if stack_file is not None else outfile
             stacks.append((files, subdataset))
 
-    def _create(stack_file, output_file, source_key=None):
-        calls.append((output_file, source_key, stack_file))
-        return output_file
-
     monkeypatch.setattr(main, "VRTStack", _Stack)
-    monkeypatch.setattr(main, "create_stack_nodata_mask", _create)
+    return stacks
+
+
+def test_prepare_nodata_mask_is_the_gslc_mask_on_the_stack_grid(tmp_path, monkeypatch):
+    """The stack mask is the combined GSLC mask resampled to the 5 m stack grid."""
+    from types import SimpleNamespace
+
+    from dolphin.masking import STACK_NODATA_MASK_NAME
+    from osgeo import gdal
+
+    # 5 m stack: 120 x 160 pixels
+    stack_tif = _write_mask_tif(
+        tmp_path / "frame_slc_stack.vrt.tif",
+        np.ones((120, 160), dtype=np.uint8),
+        500000.0,
+        4000000.0,
+        5.0,
+        5.0,
+    )
+    # Strided GSLC mask: 4x coarser (20 m), 30 x 40; left quarter and top rows invalid
+    coarse = np.ones((30, 40), dtype=np.uint8)
+    coarse[:, :10] = 0
+    coarse[:5, :] = 0
+    _write_mask_tif(tmp_path / "gslc_mask.tif", coarse, 500000.0, 4000000.0, 20.0, 20.0)
+    stacks = _fake_stack(monkeypatch, stack_tif)
     cfg = SimpleNamespace(
         work_directory=tmp_path,
         cslc_file_list=[tmp_path / "a.h5", tmp_path / "compressed_b.h5"],
         input_options=SimpleNamespace(subdataset="x"),
     )
-    main._prepare_nodata_mask(cfg)
-    assert calls == [(
-        tmp_path / STACK_NODATA_MASK_NAME,
-        "a.h5|compressed_b.h5",
-        tmp_path / "frame_slc_stack.vrt",
-    )]
+    main._prepare_nodata_mask(cfg, buffer_pixels=0)
+
+    out = tmp_path / STACK_NODATA_MASK_NAME
+    ds = gdal.Open(str(out))
+    assert (ds.RasterYSize, ds.RasterXSize) == (120, 160)
+    assert ds.GetGeoTransform() == (500000.0, 5.0, 0.0, 4000000.0, 0.0, -5.0)
+    mask = ds.GetRasterBand(1).ReadAsArray()
+    expected = np.kron(coarse, np.ones((4, 4), dtype=np.uint8))
+    np.testing.assert_array_equal(mask, expected)
+    # The data of the inputs is not read: only the stack grid is used
     assert stacks == [(cfg.cslc_file_list, "x")]
+
+
+def test_prepare_nodata_mask_without_gslc_mask_leaves_it_to_the_blocks(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from dolphin.masking import STACK_NODATA_MASK_NAME
+
+    stacks = _fake_stack(monkeypatch)
+    # A mask of an earlier run, from other inputs, must not be reused
+    stale = tmp_path / STACK_NODATA_MASK_NAME
+    stale.write_bytes(b"old")
+    cfg = SimpleNamespace(
+        work_directory=tmp_path,
+        cslc_file_list=[tmp_path / "a.h5"],
+        input_options=SimpleNamespace(subdataset="x"),
+    )
+    main._prepare_nodata_mask(cfg)
+    assert not stale.exists()
+    assert stacks == []
 
 
 def test_prepare_nodata_mask_failure_is_not_fatal(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from disp_nisar import main
+    from dolphin.masking import STACK_NODATA_MASK_NAME
+
+    _write_mask_tif(
+        tmp_path / "gslc_mask.tif",
+        np.ones((4, 4), dtype=np.uint8),
+        500000.0,
+        4000000.0,
+        20.0,
+        20.0,
+    )
 
     def _boom(files, subdataset, outfile):
         raise RuntimeError(f"cannot open {len(files)} {subdataset} {outfile}")
@@ -461,3 +523,87 @@ def test_prepare_nodata_mask_failure_is_not_fatal(tmp_path, monkeypatch):
         input_options=SimpleNamespace(subdataset="x"),
     )
     main._prepare_nodata_mask(cfg)  # each block makes its own mask instead
+    assert not (tmp_path / STACK_NODATA_MASK_NAME).exists()
+
+
+def test_prepare_nodata_mask_buffer_grows_the_valid_area_by_coarse_pixels(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from dolphin.masking import STACK_NODATA_MASK_NAME
+    from osgeo import gdal
+
+    stack_tif = _write_mask_tif(
+        tmp_path / "stack.tif",
+        np.ones((120, 160), dtype=np.uint8),
+        500000.0,
+        4000000.0,
+        5.0,
+        5.0,
+    )
+    coarse = np.zeros((30, 40), dtype=np.uint8)
+    coarse[10:20, 15:25] = 1  # a valid block, away from the borders
+    _write_mask_tif(tmp_path / "gslc_mask.tif", coarse, 500000.0, 4000000.0, 20.0, 20.0)
+    _fake_stack(monkeypatch, stack_tif)
+    cfg = SimpleNamespace(
+        work_directory=tmp_path,
+        cslc_file_list=[tmp_path / "a.h5"],
+        input_options=SimpleNamespace(subdataset="x"),
+    )
+    main._prepare_nodata_mask(cfg, buffer_pixels=1)
+    mask = gdal.Open(str(tmp_path / STACK_NODATA_MASK_NAME)).ReadAsArray()
+    grown = np.zeros((30, 40), dtype=np.uint8)
+    grown[9:21, 14:26] = 1  # one coarse pixel (4 fine pixels) more on every side
+    np.testing.assert_array_equal(mask, np.kron(grown, np.ones((4, 4), dtype=np.uint8)))
+    # No temporary file is left next to the mask
+    assert not list(tmp_path.glob(".*.grown.tif"))
+
+
+def test_buffered_stack_mask_keeps_every_valid_pixel_of_a_decimated_mask():
+    """A mask decimated by `stride` and grown by one pixel covers all valid pixels."""
+    import tempfile
+    from pathlib import Path
+
+    from osgeo import gdal
+
+    stride = 12
+    rng = np.random.default_rng(0)
+    # A tilted valid area (like a frame footprint) on a fine grid, 60 x 70 coarse px
+    rows, cols = np.indices((60 * stride, 70 * stride))
+    truth = (rows * 0.3 + 300 < cols) & (cols < 700 + rows * 0.25) & (rows > 40)
+    truth &= rows < 60 * stride - 30
+    # Decimated like `read_gslc_validity_mask`: one sample per `stride`, at any offset
+    offset = int(rng.integers(0, stride))
+    coarse = truth[offset::stride, offset::stride].astype(np.uint8)
+    assert truth.sum() > coarse.sum() * stride * stride * 0.9  # sane test input
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        fine = _write_mask_tif(
+            tmp / "fine.tif",
+            np.ones(truth.shape, np.uint8),
+            500000.0,
+            4000000.0,
+            5.0,
+            5.0,
+        )
+        for buffer_pixels, must_cover in ((0, False), (1, True)):
+            _write_mask_tif(
+                tmp / "coarse.tif",
+                coarse,
+                500000.0,
+                4000000.0,
+                5.0 * stride,
+                5.0 * stride,
+            )
+            out = tmp / f"out_{buffer_pixels}.tif"
+            main._warp_mask_to_grid(
+                tmp / "coarse.tif", fine, out, buffer_pixels=buffer_pixels
+            )
+            mask = gdal.Open(str(out)).ReadAsArray().astype(bool)
+            missed = (truth & ~mask).sum()
+            if must_cover:
+                assert missed == 0, f"{missed} valid pixels were masked"
+            else:
+                assert missed > 0  # without a buffer the decimated edge loses pixels
