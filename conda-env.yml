@@ -35,6 +35,6 @@ dependencies:
   - s3fs
   - pip:
     - spurt>0.1.0
-    # conda-forge lags behind; use the GitHub tag (dolphin v0.43.2 needs opera-utils>=0.25.9)
+    # conda-forge lags behind; use the GitHub tag (dolphin v0.43.3 needs opera-utils>=0.25.9)
     - git+https://github.com/opera-adt/opera-utils@v0.26.0
-    - git+https://github.com/isce-framework/dolphin@v0.43.2
+    - git+https://github.com/isce-framework/dolphin@v0.43.3
