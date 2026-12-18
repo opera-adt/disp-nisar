@@ -14,7 +14,7 @@ import numpy as np
 from dolphin import PathOrStr, io, stitching
 from dolphin._log import log_runtime, setup_logging
 from dolphin.io import VRTStack
-from dolphin.masking import STACK_NODATA_MASK_NAME, create_stack_nodata_mask
+from dolphin.masking import STACK_NODATA_MASK_NAME
 from dolphin.unwrap._utils import create_combined_mask
 from dolphin.utils import DummyProcessPoolExecutor, full_suffix, get_max_memory_usage
 from dolphin.workflows.config import DisplacementWorkflow
@@ -453,33 +453,145 @@ def _setup_freq_b_workflow(
     return cfg_freqB
 
 
-def _prepare_nodata_mask(cfg: DisplacementWorkflow) -> None:
-    """Make the nodata mask of the input stack once, in the work directory.
+def _prepare_nodata_mask(cfg: DisplacementWorkflow, buffer_pixels: int = 1) -> None:
+    """Make the nodata mask of the input stack from the GSLC mask of the work directory.
 
-    The mask is valid only where every input (GSLCs and compressed SLCs) has data,
-    which is what phase linking and the compressed SLC end up with. dolphin finds it
-    by its name in the work directory and reuses it for the PS selection and the
-    phase linking of every block, instead of each of them making their own. An
-    existing file is reused if it was made from the same inputs.
+    `_prepare_masks` already wrote `gslc_mask.tif`: the validity mask of all the
+    inputs (GSLCs and compressed SLCs) combined, on the strided output grid. It is
+    resampled (nearest neighbor) onto the grid of the SLC stack and written as
+    `STACK_NODATA_MASK_NAME` in the work directory. dolphin finds it there, and uses
+    it for the PS selection and the phase linking of every block, instead of reading
+    the data of every input to make a mask. Pixels which are 0 or NaN in the data
+    are still ignored by phase linking, block by block.
 
-    If it cannot be made (e.g. remote inputs), each block makes its own as before.
+    The strided mask holds one sample out of each block of `strides` pixels, so its
+    edge can be up to one of its pixels away from the true edge of the valid area.
+    Its valid area is grown by `buffer_pixels` of its own pixels before resampling,
+    so that no valid pixel of the stack is masked. The pixels this adds which have
+    no data are ignored by phase linking.
+
+    The GSLC `mask` is taken as authoritative: pixels it marks invalid (0) stay
+    masked even where the SLC has data. On the historical test frame this is about
+    6% of the pixels with data, the same ones on every date. They are not an effect
+    of the decimation, so the buffer does not bring them back.
+
+    If there is no `gslc_mask.tif` (or the stack can't be opened), nothing is written
+    and each block makes its own mask.
     """
+    gslc_mask = cfg.work_directory / "gslc_mask.tif"
+    output = cfg.work_directory / STACK_NODATA_MASK_NAME
+    if not gslc_mask.exists():
+        logger.warning(
+            f"No {gslc_mask.name} in {cfg.work_directory}: each block will make its"
+            " own nodata mask"
+        )
+        output.unlink(missing_ok=True)
+        return
     try:
         stack = VRTStack(
             cfg.cslc_file_list,
             subdataset=cfg.input_options.subdataset,
             outfile=cfg.work_directory / "frame_slc_stack.vrt",
         )
-        create_stack_nodata_mask(
-            stack_file=stack.outfile,
-            output_file=cfg.work_directory / STACK_NODATA_MASK_NAME,
-            source_key="|".join(Path(f).name for f in cfg.cslc_file_list),
+        # Made again each run: a mask of an earlier run may come from other inputs
+        output.unlink(missing_ok=True)
+        _warp_mask_to_grid(
+            gslc_mask,
+            match_file=stack.outfile,
+            output_file=output,
+            buffer_pixels=buffer_pixels,
+        )
+        logger.info(
+            f"Stack nodata mask {output} made from {gslc_mask.name}"
+            f" (valid area grown by {buffer_pixels} pixel(s) of it)"
         )
     except Exception as e:  # noqa: BLE001
         logger.warning(
             f"Could not make the nodata mask of the stack: {e}; each block will make"
             " its own"
         )
+        output.unlink(missing_ok=True)
+
+
+def _grow_valid_area(mask_file: Path, output_file: Path, buffer_pixels: int) -> None:
+    """Write `mask_file` with its valid (1) area grown by `buffer_pixels` pixels."""
+    from osgeo import gdal
+    from scipy import ndimage
+
+    src = gdal.Open(str(mask_file))
+    valid = src.GetRasterBand(1).ReadAsArray() != 0
+    # 8-connected, so the area grows by `buffer_pixels` also along the diagonals
+    grown = ndimage.binary_dilation(
+        valid, structure=np.ones((3, 3), dtype=bool), iterations=buffer_pixels
+    )
+    dst = gdal.GetDriverByName("GTiff").Create(
+        str(output_file),
+        src.RasterXSize,
+        src.RasterYSize,
+        1,
+        gdal.GDT_Byte,
+        options=["COMPRESS=LZW"],
+    )
+    dst.SetGeoTransform(src.GetGeoTransform())
+    dst.SetProjection(src.GetProjection())
+    dst.GetRasterBand(1).WriteArray(grown.astype(np.uint8))
+    src = dst = None
+
+
+def _warp_mask_to_grid(
+    mask_file: Path, match_file: Path, output_file: Path, buffer_pixels: int = 0
+) -> None:
+    """Resample the binary `mask_file` onto the grid of `match_file` (nearest).
+
+    If `buffer_pixels` > 0, the valid (1) area of `mask_file` is first grown by that
+    many of its own pixels, so the coarse mask does not drop valid pixels at its edge.
+    """
+    from osgeo import gdal
+
+    grown_file = None
+    if buffer_pixels > 0:
+        grown_file = Path(output_file).with_name(f".{Path(output_file).name}.grown.tif")
+        _grow_valid_area(mask_file, grown_file, buffer_pixels)
+        mask_file = grown_file
+
+    bounds = io.get_raster_bounds(match_file)
+    crs_wkt = io.get_raster_crs(match_file).to_wkt()
+    gt = io.get_raster_gt(match_file)
+    xsize, ysize = io.get_raster_xysize(match_file)
+    ds = gdal.Warp(
+        str(output_file),
+        str(mask_file),
+        options=gdal.WarpOptions(
+            format="GTiff",
+            dstSRS=crs_wkt,
+            outputBounds=bounds,
+            outputBoundsSRS=crs_wkt,
+            width=xsize,
+            height=ysize,
+            resampleAlg="near",
+            outputType=gdal.GDT_Byte,
+            # No nodata value: 0 is a real value (invalid). Pixels outside the input
+            # are left at the initial 0 of the new raster.
+            creationOptions=[
+                "COMPRESS=LZW",
+                "TILED=YES",
+                "BLOCKXSIZE=256",
+                "BLOCKYSIZE=256",
+                "BIGTIFF=IF_SAFER",
+            ],
+        ),
+    )
+    if grown_file is not None:
+        grown_file.unlink(missing_ok=True)
+    if ds is None:
+        msg = f"Could not warp {mask_file} onto the grid of {match_file}"
+        raise RuntimeError(msg)
+    ds = None
+    # The grid of the output must be the one of the stack
+    out_gt = io.get_raster_gt(output_file)
+    if not np.allclose(out_gt, gt, atol=1e-6):
+        msg = f"Warped mask grid {out_gt} does not match the stack grid {gt}"
+        raise RuntimeError(msg)
 
 
 def _prepare_masks(
