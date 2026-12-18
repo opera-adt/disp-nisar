@@ -2,8 +2,6 @@
 # $ conda create --name <env> --file <this file>
 # platform: linux-64
 @EXPLICIT
-# $ conda create --name <env> --file <this file>
-@EXPLICIT
 https://conda.anaconda.org/conda-forge/linux-64/aiohttp-3.14.5-py312h8b7ec3f_1.conda#6d0c58fbc27e2ba42cc5950beaee0ea7
 https://conda.anaconda.org/conda-forge/linux-64/aws-c-auth-1.1.0-h4b265a4_1.conda#d04bc831d3e6e6f58606ad12421b98fe
 https://conda.anaconda.org/conda-forge/linux-64/aws-c-cal-1.0.0-hcf7459e_2.conda#ee864832e3726bd0d18ea58a797546b1
@@ -326,5 +324,3 @@ https://conda.anaconda.org/conda-forge/noarch/yamale-6.1.0-pyhd8ed1ab_0.conda#30
 https://conda.anaconda.org/conda-forge/noarch/zarr-3.4.2-pyhc364b38_0.conda#bfdcff73406499379cdfc1e9c9769c94
 https://conda.anaconda.org/conda-forge/noarch/zict-3.0.0-pyhd8ed1ab_1.conda#e52c2ef711ccf31bb7f70ca87d144b9e
 https://conda.anaconda.org/conda-forge/noarch/zipp-4.1.2-pyh5ded981_0.conda#3a99defa674883e167603f141728de7e
-# platform: linux-64
-# This file may be used to create an environment using:
