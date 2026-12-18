@@ -49,6 +49,8 @@ dependencies:
   - tyro>=0.9.20
   - pip:
     - spurt>0.1.0
-    # conda-forge lags behind; use the GitHub tag (dolphin v1.0.0 needs opera-utils>=0.25.9; use 0.26.0)
+    # conda-forge only has dolphin 0.43.1 and opera-utils 0.25.9 (0.26.0 is still being
+    # published): use the GitHub tags until it catches up.
+    # opera-utils 0.26.0 has the compressed-SLC orbit fix (opera-utils #232).
     - git+https://github.com/opera-adt/opera-utils@v0.26.0
     - git+https://github.com/isce-framework/dolphin@v1.0.0
