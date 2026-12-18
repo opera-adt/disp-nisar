@@ -30,7 +30,7 @@ dependencies:
   - snaphu>=0.4.1
   - isce3-cpu>=0.16.0 # For baseline
   - tophu
-  # - cxx-compiler # for whirlwind
+  - whirlwind-insar  # whirlwind unwrapper (imported as `whirlwind` by dolphin); Rust-backed, no compiler needed
   - aiohttp
   - s3fs
   # dolphin (installed from its GitHub tag, with --no-deps, in the pip section) needs these
