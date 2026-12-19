@@ -83,6 +83,9 @@ def list_conda_packages(env: str = "base") -> list[Package]:
 
     # Parse the JSON string.
     package_list = json.loads(res.stdout)
+    # micromamba 2.x wraps the list: {"log_history": [...], "packages": [...]}
+    if isinstance(package_list, dict):
+        package_list = package_list["packages"]
 
     def as_package(package_info: dict) -> Package:
         name = package_info["name"]
