@@ -8,7 +8,11 @@ dependencies:
   - git  # for pip install, due to setuptools_scm
   - click>=7.0
   - cmap
-  - gdal>=3.8  # For Footprint
+  # GDAL 3.13 reads the NISAR georeferencing of GSLCs with its HDF5 driver, but not of the
+  # compressed SLCs (identity geotransform, with a projection), and dolphin only patches
+  # the georeferencing when the projection is empty: a stack with a compressed SLC first
+  # then has the identity geotransform. Remove the cap when dolphin handles that.
+  - gdal>=3.8,<3.13  # For Footprint
   - libgdal-netcdf
   - libgdal-hdf5
   - h5netcdf>=1.0
